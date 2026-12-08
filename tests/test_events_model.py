@@ -196,3 +196,19 @@ def test_stop_propagation_round_trips():
     raw = {"type": "script", "scope": "G", "stopPropagation": True, "config": {"script": "\tpass"}}
     h = TypeAdapter(EventHandler).validate_python(raw)
     assert h.model_dump(exclude_none=True, mode="json") == raw
+
+
+def test_nav_handler_page_and_view_targets_round_trip():
+    """Designer Page/View nav actions ({"page": ...} / {"view": ..., "params": ...}) round-trip exactly."""
+    import pytest
+    from pydantic import ValidationError
+    from ignition_gen_sdk.models.views.events import NavEventHandler, NavEventConfig
+
+    for cfg in ({"page": "/SCADA"}, {"view": "Folder/View", "params": {"tagPath": "x"}}):
+        raw = {"config": cfg, "scope": "C", "type": "nav"}
+        out = NavEventHandler.model_validate(raw).model_dump(exclude_none=True, mode="json")
+        assert out == raw
+
+    for bad in ({}, {"page": "/a", "url": "http://x"}):
+        with pytest.raises(ValidationError):
+            NavEventConfig.model_validate(bad)
