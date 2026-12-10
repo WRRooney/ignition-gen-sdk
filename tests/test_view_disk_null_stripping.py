@@ -1,9 +1,10 @@
 """view_to_disk strips nulls the Designer strips — and only those.
 
-A null inside position/props is an unset layout/style value the Designer
-deletes on save; emitting it produces a phantom diff on every round-trip.
-A null anywhere else is a DECLARED property with no value yet, and dropping
-the key would drop the declaration.
+A null inside position or props.style is an unset layout/style value the
+Designer deletes on save; emitting it produces a phantom diff on every
+round-trip. A null anywhere else is kept: in custom/params it is a DECLARED
+property with no value yet, and in the rest of props it is a component-schema
+value the Designer saves (chart series column width, axis grid minDistance).
 """
 from ignition_gen_sdk.backends.project_disk import dumps_designer
 from ignition_gen_sdk.models.views.view import View
@@ -20,7 +21,7 @@ def _view(root: dict) -> dict:
     ).model_dump(exclude_none=True, mode="json")
 
 
-def test_position_and_props_nulls_are_dropped_declarations_are_kept() -> None:
+def test_position_and_style_nulls_dropped_other_nulls_kept() -> None:
     from ignition_gen_sdk.serializers.view_disk import _sorted_keys
 
     emitted = _sorted_keys(
@@ -33,7 +34,21 @@ def test_position_and_props_nulls_are_dropped_declarations_are_kept() -> None:
                         "meta": {"name": "Child"},
                         "type": "ia.display.label",
                         "position": {"basis": None, "grow": 1},
-                        "props": {"direction": None, "text": "hi"},
+                        "props": {
+                            "direction": None,
+                            "style": {"color": None, "margin": "4px"},
+                            "text": "hi",
+                        },
+                    },
+                    {
+                        "meta": {"name": "Chart"},
+                        "type": "ia.chart.xy",
+                        "props": {
+                            "series": [
+                                {"column": {"appearance": {"height": None, "width": None}}}
+                            ],
+                            "yAxes": [{"appearance": {"grid": {"minDistance": None}}}],
+                        },
                     }
                 ],
             }
@@ -42,7 +57,15 @@ def test_position_and_props_nulls_are_dropped_declarations_are_kept() -> None:
 
     child = emitted["root"]["children"][0]
     assert child["position"] == {"grow": 1}, "unset position keys must go"
-    assert child["props"] == {"text": "hi"}, "unset props keys must go"
+    assert child["props"] == {
+        "direction": None,
+        "style": {"margin": "4px"},
+        "text": "hi",
+    }, "only props.style nulls go"
+
+    chart = emitted["root"]["children"][1]["props"]
+    assert chart["series"][0]["column"]["appearance"] == {"height": None, "width": None}
+    assert chart["yAxes"][0]["appearance"]["grid"] == {"minDistance": None}
 
     # Declared-but-empty properties keep their keys, or the declaration is lost.
     assert emitted["params"] == {"tagPath": None}
@@ -62,6 +85,6 @@ def test_dumps_designer_escapes_like_gson() -> None:
 
 
 if __name__ == "__main__":
-    test_position_and_props_nulls_are_dropped_declarations_are_kept()
+    test_position_and_style_nulls_dropped_other_nulls_kept()
     test_dumps_designer_escapes_like_gson()
     print("ok")
