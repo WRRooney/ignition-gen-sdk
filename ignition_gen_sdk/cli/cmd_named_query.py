@@ -58,8 +58,28 @@ def write_cmd(
         Path, typer.Option("--file", help="Path to the .sql file to write as query.sql.")
     ],
     database: Annotated[
-        str, typer.Option("--database", help="Datasource name the query runs against.")
-    ],
+        Optional[str],
+        typer.Option(
+            "--database",
+            help="Datasource name the query runs against. Omit with --database-param.",
+        ),
+    ] = None,
+    database_param: Annotated[
+        Optional[str],
+        typer.Option(
+            "--database-param",
+            help="Make the connection a parameter with this name (the caller "
+            "passes it like any other parameter; the resource's database is '{}').",
+        ),
+    ] = None,
+    query_string: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--query-string",
+            help="Repeatable QueryString parameter NAME, pasted into the SQL at "
+            "'{NAME}' (table or column names; never user input).",
+        ),
+    ] = None,
     param: Annotated[
         Optional[list[str]],
         typer.Option(
@@ -111,10 +131,27 @@ def write_cmd(
         render_error(ValueError(f"--file could not be read: {e}"), no_color=False)
         raise typer.Exit(code=1) from None
 
+    if (database is None) == (database_param is None):
+        render_error(
+            ValueError("give exactly one of --database or --database-param."),
+            no_color=False,
+        )
+        raise typer.Exit(code=1)
     try:
+        params = _parse_params(param or [])
+        params += [
+            NamedQueryParameter(identifier=n.strip(), sqlType="String", kind="QueryString")
+            for n in (query_string or [])
+        ]
+        if database_param:
+            params.append(
+                NamedQueryParameter(
+                    identifier=database_param.strip(), sqlType="String", kind="Database"
+                )
+            )
         config = NamedQuery(
-            database=database,
-            parameters=_parse_params(param or []),
+            database=database if database is not None else "{}",
+            parameters=params,
             type=query_type,
             cacheEnabled=cache_seconds > 0,
             cacheAmount=max(1, cache_seconds),
@@ -129,21 +166,14 @@ def write_cmd(
     if dry_run:
         import json
 
-        from ..backends.project_disk import sql_bind_parameters
+        from ..backends.project_disk import check_named_query_parameters
         from ..serializers.resource_metadata import named_query_resource_json
 
-        declared = {p.identifier for p in config.parameters}
-        used = sql_bind_parameters(sql)
-        if used != declared:
-            render_error(
-                ValueError(
-                    f"parameter mismatch — in SQL but undeclared: "
-                    f"{sorted(used - declared) or 'none'}; declared but absent "
-                    f"from SQL: {sorted(declared - used) or 'none'}."
-                ),
-                no_color=False,
-            )
-            raise typer.Exit(code=1)
+        try:
+            check_named_query_parameters(query_path, sql, config)
+        except ValueError as e:
+            render_error(e, no_color=False)
+            raise typer.Exit(code=1) from None
         typer.echo("=== query.sql ===")
         typer.echo(sql)
         typer.echo("=== resource.json ===")

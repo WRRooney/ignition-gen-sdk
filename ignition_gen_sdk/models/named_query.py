@@ -39,10 +39,18 @@ CacheUnit = Literal["SEC", "MIN", "HOUR", "DAY"]
 QueryType = Literal["Query", "Update", "Scalar Query"]
 
 
+# How the gateway uses a parameter. "Parameter" is a ``:name`` bind value.
+# "QueryString" is pasted into the SQL text at ``{name}`` (a table or column
+# name; never user input). "Database" names the connection the query runs on
+# and does not appear in the SQL; the resource's ``database`` is then "{}".
+ParameterKind = Literal["Parameter", "QueryString", "Database"]
+
+
 class NamedQueryParameter(IgnitionBaseModel):
-    """One ``:identifier`` bind parameter."""
+    """One named-query parameter: ``:name`` bind, ``{name}`` text, or database."""
 
     identifier: str
+    kind: ParameterKind = "Parameter"
     sqlType: str = Field(
         description="Ignition DataType string, e.g. 'String', 'Int4', 'DateTime'."
     )
@@ -74,7 +82,7 @@ class NamedQueryParameter(IgnitionBaseModel):
     def emit(self) -> dict:
         """The ``attributes.parameters[]`` entry the gateway expects."""
         return {
-            "type": "Parameter",
+            "type": self.kind,
             "identifier": self.identifier,
             "sqlType": TagDataType(self.sqlType)._int_value,
         }

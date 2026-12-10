@@ -120,6 +120,43 @@ def sql_bind_parameters(sql: str) -> set[str]:
     return found
 
 
+def check_named_query_parameters(query_path: str, sql: str, config) -> None:
+    """Raise ValueError unless ``config``'s parameters match ``sql``.
+
+    ``:name`` binds must match the "Parameter" kind exactly; every
+    "QueryString" must appear as ``{name}``; at most one "Database" parameter,
+    present exactly when the resource's database is "{}".
+    """
+    kinds: dict[str, set[str]] = {"Parameter": set(), "QueryString": set(), "Database": set()}
+    for p in config.parameters:
+        kinds[p.kind].add(p.identifier)
+    declared = kinds["Parameter"]
+    used = sql_bind_parameters(sql)
+    if used != declared:
+        missing = sorted(used - declared)
+        unused = sorted(declared - used)
+        raise ValueError(
+            f"named query {query_path!r}: parameter mismatch — "
+            f"in SQL but undeclared: {missing or 'none'}; "
+            f"declared but absent from SQL: {unused or 'none'}. "
+            "Note Ignition scans COMMENTS for parameters too, so a ':word' "
+            "in a comment counts as a use."
+        )
+    absent = sorted(n for n in kinds["QueryString"] if "{%s}" % n not in sql)
+    if absent:
+        raise ValueError(
+            f"named query {query_path!r}: query-string parameter(s) {absent} "
+            "never appear as '{name}' in the SQL."
+        )
+    if len(kinds["Database"]) > 1:
+        raise ValueError(f"named query {query_path!r}: only one database parameter.")
+    if bool(kinds["Database"]) != (config.database == "{}"):
+        raise ValueError(
+            f"named query {query_path!r}: a database parameter needs "
+            "database '{}' and vice versa."
+        )
+
+
 def _split_view_path_segments(view_path: str) -> list[str]:
     """Split, filter, validate, and encode a slash-separated view path.
 
@@ -781,18 +818,7 @@ class ProjectDiskBackend:
         """
         from ..serializers.resource_metadata import named_query_resource_json
 
-        declared = {p.identifier for p in config.parameters}
-        used = sql_bind_parameters(sql)
-        if used != declared:
-            missing = sorted(used - declared)
-            unused = sorted(declared - used)
-            raise ValueError(
-                f"named query {query_path!r}: parameter mismatch — "
-                f"in SQL but undeclared: {missing or 'none'}; "
-                f"declared but absent from SQL: {unused or 'none'}. "
-                "Note Ignition scans COMMENTS for parameters too, so a ':word' "
-                "in a comment counts as a use."
-            )
+        check_named_query_parameters(query_path, sql, config)
 
         root = self._project_named_query_root(project)
         segments = _split_view_path_segments(query_path)
