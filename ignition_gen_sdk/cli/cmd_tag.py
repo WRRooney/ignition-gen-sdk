@@ -767,13 +767,34 @@ def udt_type_cmd(
         bool,
         typer.Option("--scan/--no-scan", help="POST /scan/config after a successful write. Default: scan."),
     ] = True,
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            help="disk: merge into udts.json + scan (new or leaf types). api: tags/import "
+            "through the gateway's edit path, parent first, Overwrite policy; needed when "
+            "a change moves or adds members across a parent/child type chain.",
+        ),
+    ] = "disk",
 ) -> None:
-    """Write a UDT *definition* (UdtType) to ``tag-type-definition`` on disk.
+    """Write UDT *definitions* (UdtType).
 
-    Disk-only (UDT defs have no API import path). Pairs with ``ign tag push``
-    for atomic tags / UDT instances.
+    ``--backend disk`` (default) merges the types into the folder's
+    ``udts.json`` by name and scans. A scan cannot change a loaded type chain,
+    so a member added to or moved into a parent never reaches loaded child
+    types; use ``--backend api`` for that. It imports each type through
+    ``tags/import`` parent first, re-kinds bare overrides of inherited
+    UdtInstance members for import, then exports the folder and fails if the
+    gateway left any ``*_duplicate_N`` member (a child type with a colliding
+    member that is not in the file).
     """
     types = _load_udt_types_file(file)
+    if backend not in ("disk", "api"):
+        render_error(ValueError(f"--backend must be disk or api (got {backend!r})"), no_color=False)
+        raise typer.Exit(code=1)
+    if backend == "api":
+        _udt_type_api(types, provider, path, dry_run)
+        return
     if dry_run:
         typer.echo(json.dumps(udt_types_to_disk(types), indent=2))
         return
@@ -802,6 +823,89 @@ def udt_type_cmd(
                 f"disk but Designer may not see it until the next scan tick. Reason: {e}",
                 err=True,
             )
+
+
+def _udt_type_api(types: list[UdtType], provider: str, path: str, dry_run: bool) -> None:
+    """``udt-type --backend api``: see udt_type_cmd."""
+    from ..backends import udt_type_import as uti
+
+    folder = path.strip("/")
+    settings: Settings | None
+    try:
+        settings = Settings()  # type: ignore[call-arg]
+    except (FileNotFoundError, ValueError):
+        if not dry_run:
+            render_error(AuthMissingError("check that IGNITION_API_TOKEN is set"), no_color=False)
+            raise typer.Exit(code=1) from None
+        settings = None
+
+    disk = DiskBackend(settings) if settings is not None else None
+    cache: dict[str, list] = {}
+
+    def lookup(type_id: str) -> dict | None:
+        """A type by typeId from its folder's udts.json on disk (None if unknown)."""
+        if disk is None:
+            return None
+        folder_of, _, name = type_id.rpartition("/")
+        if folder_of not in cache:
+            try:
+                cache[folder_of] = disk.read_udt_types(provider, folder_of)
+            except (TagNotFoundError, ValueError):
+                cache[folder_of] = []
+        return next((t for t in cache[folder_of] if t.get("name") == name), None)
+
+    try:
+        bodies = uti.plan(udt_types_to_disk(types), folder, lookup)
+    except ValueError as e:
+        render_error(e, no_color=False)
+        raise typer.Exit(code=1) from None
+    types_path = "_types_/" + folder if folder else "_types_"
+    query = urlencode([("provider", provider), ("path", types_path), ("type", "json"),
+                       ("collisionPolicy", uti.POLICY)])
+    import_path = f"/data/api/v1/tags/import?{query}"
+    if dry_run:
+        typer.echo(f"=== {len(bodies)} import(s), parent first: POST {import_path} ===")
+        for body in uti.iter_bodies(bodies):
+            typer.echo(json.dumps(body, indent=2))
+        return
+
+    client = IgnitionAPIClient(settings)
+    try:
+        for body in uti.iter_bodies(bodies):
+            name = body["tags"][0]["name"]
+            response = client.request("POST", import_path, json=body)
+            result = response.json() if response.text else {}
+            failure = result.get("failureCount", 0) if isinstance(result, dict) else 0
+            typer.echo(f"Imported {types_path}/{name}: failureCount={failure}")
+            if failure:
+                typer.echo(json.dumps(result, indent=2))
+                raise typer.Exit(code=1)
+        export = client.request(
+            "GET",
+            "/data/api/v1/tags/export?" + urlencode(
+                [("provider", provider), ("path", types_path), ("type", "json"), ("recursive", "true")]
+            ),
+        ).json()
+    except (AuthMissingError, AuthScopeError, PayloadError, GatewayError, NetworkError, ValueError) as e:
+        render_error(e, no_color=False)
+        raise typer.Exit(code=1) from None
+    finally:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    dupes = uti.find_duplicates(export)
+    if dupes:
+        typer.echo(
+            "Error: the gateway renamed colliding child members; add these child types "
+            "to --file with their intended (override-only) body and run again:",
+            err=True,
+        )
+        for d in dupes:
+            typer.echo(f"  {d}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"No *_duplicate_N members under [{provider}]{types_path}.")
 
 
 def _parse_json_ish(raw: str) -> Any:
