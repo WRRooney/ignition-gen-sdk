@@ -232,11 +232,16 @@ class DiskBackend:
         """Write a UDT *definition* ``udts.json`` (flat) + ``unary-resource.json``
         under ``config/resources/core/ignition/tag-type-definition/``.
 
+        Merges by name into an existing ``udts.json``: same-named types are
+        replaced, new ones appended, every other type in the file kept. A
+        folder's types share one file, so a whole-file rewrite would delete
+        the siblings from the gateway on the next scan.
+
         Returns the directory written to. Gateway needs a `/scan/config` after.
         """
         dest = self._tag_type_def_path(provider, path)
         self._assert_not_local(dest)
-        payload = udt_types_to_disk(types)
+        payload = _merge_by_name(dest / "udts.json", udt_types_to_disk(types))
         self._write_payload_with_sidecar(
             dest, "udts.json", dumps_designer(payload)
         )

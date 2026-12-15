@@ -43,6 +43,19 @@ class TestWriteUdtTypes(unittest.TestCase):
             sidecar = json.loads((dest / "unary-resource.json").read_text())
             self.assertEqual(sidecar["files"], ["udts.json"])
 
+    def test_merges_by_name_and_keeps_siblings(self):
+        from ignition_gen_sdk.backends.disk_backend import DiskBackend
+        from ignition_gen_sdk.models.tags.udt import UdtType
+        with tempfile.TemporaryDirectory() as d:
+            be = DiskBackend(_settings_with_root(Path(d)))
+            be.write_udt_types("default", "Kit", [UdtType(name="A"), _watertank(), UdtType(name="C")])
+            tank = _watertank()
+            tank.tags = tank.tags[:1]
+            dest = be.write_udt_types("default", "Kit", [tank, UdtType(name="D")])
+            udts = json.loads((dest / "udts.json").read_text())
+            self.assertEqual([t["name"] for t in udts], ["A", "WaterTank", "C", "D"])
+            self.assertEqual([m["name"] for m in udts[1]["tags"]], ["Level"])
+
     def test_path_containment_guard(self):
         from ignition_gen_sdk.backends.disk_backend import DiskBackend
         with tempfile.TemporaryDirectory() as d:
