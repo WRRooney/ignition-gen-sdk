@@ -190,10 +190,9 @@ _MODIFIERS = {"ctrl": "Control", "shift": "Shift"}
 _SHOT_NAME_RE = r"[A-Za-z0-9._-]{1,64}"
 
 
-def _split_css(rest: str) -> tuple[str, str]:
-    """Split ``<css>:<text>`` at the first ':' outside brackets, parens and
-    quotes, so attribute selectors may hold colons (pure)."""
-    depth, quote = 0, ""
+def _top_colons(rest: str) -> list[int]:
+    """Indexes of every ':' outside brackets, parens and quotes (pure)."""
+    out, depth, quote = [], 0, ""
     for i, ch in enumerate(rest):
         if quote:
             quote = "" if ch == quote else quote
@@ -204,8 +203,17 @@ def _split_css(rest: str) -> tuple[str, str]:
         elif ch in "])":
             depth -= 1
         elif ch == ":" and depth == 0:
-            return rest[:i], rest[i + 1:]
-    raise ValueError(f"step needs '<css>:<text>', got {rest!r}")
+            out.append(i)
+    return out
+
+
+def _split_css(rest: str) -> tuple[str, str]:
+    """Split ``<css>:<text>`` at the first top-level ':', so attribute
+    selectors may hold colons (pure)."""
+    colons = _top_colons(rest)
+    if not colons:
+        raise ValueError(f"step needs '<css>:<text>', got {rest!r}")
+    return rest[:colons[0]], rest[colons[0] + 1:]
 
 
 def parse_step(spec: str) -> tuple:
@@ -217,6 +225,9 @@ def parse_step(spec: str) -> tuple:
     ``shot:<name>``              -> ("shot", name)
     ``hover:<css>``              -> ("hover", css)
     ``press:<key>[:<css>]``      -> ("press", key, css or "")  key per Playwright, e.g. Enter, Control+a
+    ``time:<label>:<css>[:<q>]`` -> ("time", label, css, cls, text)  q = ``.<class>`` or text;
+                                    the LAST top-level ':' starts q, so a css ending in a
+                                    pseudo-class (li:first-child) needs a q
     """
     import re
 
@@ -250,37 +261,71 @@ def parse_step(spec: str) -> tuple:
         if not key:
             raise ValueError(f"bad --step {spec!r}: empty key")
         return ("press", key, css)
-    raise ValueError(f"bad --step {spec!r}: kind must be click, type, hover, press, expect-text or shot")
+    if kind == "time":
+        label, _, rest = rest.partition(":")
+        if not re.fullmatch(_SHOT_NAME_RE, label):
+            raise ValueError(f"bad --step {spec!r}: time label must be 1-64 of A-Z a-z 0-9 . _ -")
+        colons = _top_colons(rest)
+        css, q = (rest[:colons[-1]], rest[colons[-1] + 1:]) if colons else (rest, "")
+        if not css or (q.startswith(".") and len(q) == 1):
+            raise ValueError(f"bad --step {spec!r}: expected 'time:<label>:<css>[:.<class>|:<text>]'")
+        return ("time", label, css, q[1:] if q.startswith(".") else "", "" if q.startswith(".") else q)
+    raise ValueError(f"bad --step {spec!r}: kind must be click, type, hover, press, expect-text, shot or time")
 
 
-def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tuple[list[str], list[str]]:
-    """Run parsed steps in order. Returns (failures, screenshots). A failed
-    step is recorded and the rest still run, so one bad selector does not hide
-    the others."""
+def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tuple[list[str], list[str], dict]:
+    """Run parsed steps in order. Returns (failures, screenshots, timings).
+    A failed step is recorded and the rest still run, so one bad selector
+    does not hide the others. A ``time`` step measures from the end of the
+    previous action (click/type/hover/press; else the start of the steps)
+    until its locator is visible; timings maps label -> ms."""
     import os
+    import time
 
     failures: list[str] = []
     shots: list[str] = []
-    for step in steps:
+    timings: dict[str, int] = {}
+    mark = time.monotonic()
+    for i, step in enumerate(steps):
         kind = step[0]
+        # The 500 ms settle after an action would pad a timing; skip it when one follows.
+        settle = 0 if i + 1 < len(steps) and steps[i + 1][0] == "time" else 500
         try:
             if kind == "click":
                 page.locator(step[1]).first.click(modifiers=step[2], timeout=timeout_ms)
-                page.wait_for_timeout(500)  # Perspective round-trip
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)  # Perspective round-trip
             elif kind == "type":
                 box = page.locator(step[1]).first
                 box.fill(step[2], timeout=timeout_ms)
                 box.blur()  # text fields commit on blur
-                page.wait_for_timeout(500)
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)
             elif kind == "hover":
                 page.locator(step[1]).first.hover(timeout=timeout_ms)
-                page.wait_for_timeout(500)
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)
             elif kind == "press":
                 if step[2]:
                     page.locator(step[2]).first.press(step[1], timeout=timeout_ms)
                 else:
                     page.keyboard.press(step[1])  # whatever has focus
-                page.wait_for_timeout(500)
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)
+            elif kind == "time":
+                _, label, css, cls, text = step
+                loc = page.locator(css)
+                if cls:
+                    loc = loc.and_(page.locator(f".{cls}"))
+                if text:
+                    loc = loc.filter(has_text=text)
+                try:
+                    loc.first.wait_for(state="visible", timeout=timeout_ms)
+                except Exception:  # noqa: BLE001 - Playwright timeout
+                    want = f"{css}" + (f" .{cls}" if cls else "") + (f" {text!r}" if text else "")
+                    failures.append(f"time:{label}: {want} not matched within {timeout_ms} ms")
+                    continue
+                timings[label] = round((time.monotonic() - mark) * 1000)
             elif kind == "expect-text":
                 if not _wait_for_text(page, step[1], timeout_ms):
                     failures.append(f"expect-text: {step[1]!r} not found")
@@ -290,7 +335,7 @@ def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tupl
                 shots.append(path)
         except Exception as e:  # noqa: BLE001 - a Playwright timeout/selector error is a step failure
             failures.append(f"{kind}:{step[1]}: {str(e).splitlines()[0] if str(e) else type(e).__name__}")
-    return failures, shots
+    return failures, shots, timings
 
 
 def _wait_for_text(page, text: str, timeout_ms: int) -> bool:
@@ -357,7 +402,7 @@ def validate(
     Returns a dict with: url, http_status, console_errors, page_errors,
     eula_dismissed, login_wall, component_crashes, quality_error_overlays,
     crashed_components, visible_text_sample, visible_text, screenshot, and
-    with ``steps`` (see :func:`parse_step`): step_failures, step_screenshots.
+    with ``steps`` (see :func:`parse_step`): step_failures, step_screenshots, step_timings.
 
     ``login`` = (user, password): sign in through the IdP form first.
 
@@ -420,7 +465,7 @@ def validate(
         if steps:
             import os
 
-            result["step_failures"], result["step_screenshots"] = _run_steps(
+            result["step_failures"], result["step_screenshots"], result["step_timings"] = _run_steps(
                 page, steps, os.path.dirname(os.path.abspath(out_png)), connect_timeout_ms)
         try:
             visible = page.inner_text("body").lower()

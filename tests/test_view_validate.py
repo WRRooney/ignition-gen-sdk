@@ -282,7 +282,7 @@ class TestSteps(unittest.TestCase):
         page = MagicMock()
         page.inner_text.return_value = "hello world"
         page.locator.return_value.first.click.side_effect = [None, Exception("Timeout 15000ms\nmore")]
-        failures, shots = _run_steps(page, [
+        failures, shots, _ = _run_steps(page, [
             ("click", ".a", ["Control"]), ("type", "input", "42"), ("expect-text", "hello"),
             ("expect-text", "absent"), ("shot", "s1"), ("hover", ".h"), ("press", "Enter", ""),
             ("press", "Tab", "input"), ("click", ".b", []),
@@ -294,6 +294,41 @@ class TestSteps(unittest.TestCase):
         self.assertEqual(failures, ["expect-text: 'absent' not found", "click:.b: Timeout 15000ms"])
         page.locator.return_value.first.click.assert_any_call(modifiers=["Control"], timeout=1000)
         page.locator.return_value.first.fill.assert_called_once_with("42", timeout=1000)
+
+    def test_parse_time_step(self):
+        from ignition_gen_sdk.validation.runtime import parse_step
+        self.assertEqual(parse_step("time:open:.panel"), ("time", "open", ".panel", "", ""))
+        self.assertEqual(parse_step("time:sel:li:first-child:.selected"), ("time", "sel", "li:first-child", "selected", ""))
+        self.assertEqual(parse_step('time:t1:[data-x="a:b"]:Saved'), ("time", "t1", '[data-x="a:b"]', "", "Saved"))
+        for bad in ("time:", "time:x", "time:x:", "time:../x:.a", "time:x:.a:."):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_step(bad)
+
+    def test_run_steps_time_measures_and_fails_on_timeout(self):
+        from unittest.mock import MagicMock
+
+        from ignition_gen_sdk.validation.runtime import _run_steps
+        page = MagicMock()
+        loc = page.locator.return_value
+        loc.and_.return_value.first.wait_for.side_effect = Exception("Timeout")
+        failures, _, timings = _run_steps(page, [
+            ("click", ".a", []), ("time", "open", ".p", "", "Done"), ("time", "sel", ".r", "on", ""),
+        ], "/tmp/out", 1000)
+        page.wait_for_timeout.assert_called_once_with(0)  # no settle pad before a timing
+        loc.filter.assert_called_once_with(has_text="Done")
+        loc.filter.return_value.first.wait_for.assert_called_once_with(state="visible", timeout=1000)
+        self.assertEqual(list(timings), ["open"])
+        self.assertIsInstance(timings["open"], int)
+        self.assertEqual(failures, ["time:sel: .r .on not matched within 1000 ms"])
+
+    def test_validate_cmd_prints_timings(self):
+        from ignition_gen_sdk.cli import app
+        with patch("ignition_gen_sdk.validation.runtime.validate",
+                   return_value=dict(_CLEAN, step_timings={"open": 123})):
+            res = _runner().invoke(app, ["view", "validate", "--project", "Demo", "--step", "time:open:.p"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn("open: 123 ms", res.output)
+        self.assertIn('"step_timings"', res.output)
 
     def test_validate_cmd_bad_step_exits_1(self):
         from ignition_gen_sdk.cli import app
