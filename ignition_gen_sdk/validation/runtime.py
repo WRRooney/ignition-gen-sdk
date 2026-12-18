@@ -148,6 +148,7 @@ def verdict(result: dict) -> tuple[bool, list[str]]:
         comps = result.get("crashed_components") or []
         detail = f" ({', '.join(c for c in comps if c)})" if any(comps) else ""
         reasons.append(f"{crashes} component crash(es){detail}")
+    reasons.extend(f"step failed: {f}" for f in result.get("step_failures") or [])
     return (len(reasons) == 0, reasons)
 
 
@@ -185,6 +186,144 @@ def warnings(result: dict) -> list[str]:
     return out
 
 
+_MODIFIERS = {"ctrl": "Control", "shift": "Shift"}
+_SHOT_NAME_RE = r"[A-Za-z0-9._-]{1,64}"
+
+
+def _split_css(rest: str) -> tuple[str, str]:
+    """Split ``<css>:<text>`` at the first ':' outside brackets, parens and
+    quotes, so attribute selectors may hold colons (pure)."""
+    depth, quote = 0, ""
+    for i, ch in enumerate(rest):
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            return rest[:i], rest[i + 1:]
+    raise ValueError(f"step needs '<css>:<text>', got {rest!r}")
+
+
+def parse_step(spec: str) -> tuple:
+    """Parse one ``--step`` spec into a tuple (pure). Raises ValueError.
+
+    ``click:<css>[:ctrl|shift]`` -> ("click", css, modifiers)
+    ``type:<css>:<text>``        -> ("type", css, text)
+    ``expect-text:<text>``       -> ("expect-text", text)
+    ``shot:<name>``              -> ("shot", name)
+    """
+    import re
+
+    kind, sep, rest = spec.partition(":")
+    if not sep or not rest:
+        raise ValueError(f"bad --step {spec!r}: expected '<kind>:<arg>'")
+    if kind == "click":
+        css, mods = rest, []
+        for name, key in _MODIFIERS.items():
+            if css.endswith(":" + name):
+                css, mods = css[: -len(name) - 1], [key]
+                break
+        if not css:
+            raise ValueError(f"bad --step {spec!r}: empty selector")
+        return ("click", css, mods)
+    if kind == "type":
+        css, text = _split_css(rest)
+        if not css:
+            raise ValueError(f"bad --step {spec!r}: empty selector")
+        return ("type", css, text)
+    if kind == "expect-text":
+        return ("expect-text", rest)
+    if kind == "shot":
+        if not re.fullmatch(_SHOT_NAME_RE, rest):
+            raise ValueError(f"bad --step {spec!r}: shot name must be 1-64 of A-Z a-z 0-9 . _ -")
+        return ("shot", rest)
+    raise ValueError(f"bad --step {spec!r}: kind must be click, type, expect-text or shot")
+
+
+def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tuple[list[str], list[str]]:
+    """Run parsed steps in order. Returns (failures, screenshots). A failed
+    step is recorded and the rest still run, so one bad selector does not hide
+    the others."""
+    import os
+
+    failures: list[str] = []
+    shots: list[str] = []
+    for step in steps:
+        kind = step[0]
+        try:
+            if kind == "click":
+                page.locator(step[1]).first.click(modifiers=step[2], timeout=timeout_ms)
+                page.wait_for_timeout(500)  # Perspective round-trip
+            elif kind == "type":
+                box = page.locator(step[1]).first
+                box.fill(step[2], timeout=timeout_ms)
+                box.blur()  # text fields commit on blur
+                page.wait_for_timeout(500)
+            elif kind == "expect-text":
+                if not _wait_for_text(page, step[1], timeout_ms):
+                    failures.append(f"expect-text: {step[1]!r} not found")
+            elif kind == "shot":
+                path = os.path.join(shot_dir, f"{step[1]}.png")
+                page.screenshot(path=path, full_page=True)
+                shots.append(path)
+        except Exception as e:  # noqa: BLE001 - a Playwright timeout/selector error is a step failure
+            failures.append(f"{kind}:{step[1]}: {str(e).splitlines()[0] if str(e) else type(e).__name__}")
+    return failures, shots
+
+
+def _wait_for_text(page, text: str, timeout_ms: int) -> bool:
+    """Poll the visible text until ``text`` appears or the timeout passes."""
+    for _ in range(max(1, timeout_ms // 500)):
+        try:
+            if text in page.inner_text("body"):
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
+    return False
+
+
+def login_url(target_url: str) -> str:
+    """The Perspective login route for a client URL (pure).
+
+    ``<base>/data/perspective/client/<project>[/...]`` ->
+    ``<base>/data/perspective/login/<project>``; the gateway redirects that to
+    its IdP form and back to the client once signed in.
+    """
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(target_url)
+    marker = "/data/perspective/client/"
+    if marker not in parts.path:
+        raise ValueError(f"--login needs a Perspective client URL, got {target_url!r}")
+    project = parts.path.split(marker, 1)[1].split("/", 1)[0]
+    if not project:
+        raise ValueError(f"--login: no project in {target_url!r}")
+    return f"{parts.scheme}://{parts.netloc}/data/perspective/login/{project}"
+
+
+def _login(page, target_url: str, user: str, password: str, timeout_ms: int) -> None:
+    """Sign in through the gateway IdP form (username, CONTINUE, password,
+    CONTINUE). Credentials are never put in an error message."""
+    page.goto(login_url(target_url), wait_until="networkidle", timeout=timeout_ms)
+    page.fill("input[name=username]", user, timeout=timeout_ms)
+    page.get_by_text("CONTINUE", exact=True).click(timeout=timeout_ms)
+    page.locator("input[name=password]").wait_for(state="visible", timeout=timeout_ms)
+    page.fill("input[name=password]", password, timeout=timeout_ms)
+    page.get_by_text("CONTINUE", exact=True).click(timeout=timeout_ms)
+    try:
+        page.wait_for_url(lambda u: "/idp/" not in u, timeout=timeout_ms)
+    except Exception:
+        raise RuntimeValidationError(
+            "--login: still on the IdP form after submitting; check "
+            "IGNITION_VALIDATE_USER / IGNITION_VALIDATE_PASSWORD."
+        ) from None
+
+
 def validate(
     target_url: str,
     out_png: str = "/tmp/perspective.png",
@@ -192,12 +331,17 @@ def validate(
     timeout_ms: int = 30000,
     hydrate_ms: int = 3000,
     connect_timeout_ms: int = 15000,
+    steps: list[tuple] | None = None,
+    login: tuple[str, str] | None = None,
 ) -> dict:
     """Render ``target_url`` in headless Chrome and report runtime health.
 
     Returns a dict with: url, http_status, console_errors, page_errors,
     eula_dismissed, login_wall, component_crashes, quality_error_overlays,
-    crashed_components, visible_text_sample, screenshot.
+    crashed_components, visible_text_sample, visible_text, screenshot, and
+    with ``steps`` (see :func:`parse_step`): step_failures, step_screenshots.
+
+    ``login`` = (user, password): sign in through the IdP form first.
 
     Raises :class:`RuntimeValidationError` if Playwright is not installed.
     """
@@ -218,6 +362,8 @@ def validate(
             lambda m: result["console_errors"].append(m.text) if m.type == "error" else None,
         )
         page.on("pageerror", lambda e: result["page_errors"].append(str(e)))
+        if login:
+            _login(page, target_url, login[0], login[1], timeout_ms)
         resp = page.goto(target_url, wait_until="networkidle", timeout=timeout_ms)
         result["http_status"] = resp.status if resp else None
         page.wait_for_timeout(hydrate_ms)
@@ -253,6 +399,11 @@ def validate(
             page.wait_for_timeout(500)
         # Let bindings settle.
         page.wait_for_timeout(hydrate_ms)
+        if steps:
+            import os
+
+            result["step_failures"], result["step_screenshots"] = _run_steps(
+                page, steps, os.path.dirname(os.path.abspath(out_png)), connect_timeout_ms)
         try:
             visible = page.inner_text("body").lower()
         except Exception:
@@ -297,9 +448,10 @@ def validate(
         except Exception:
             result["crashed_components"] = []
         try:
-            result["visible_text_sample"] = page.inner_text("body")[:400]
+            result["visible_text"] = page.inner_text("body")
         except Exception:
-            result["visible_text_sample"] = ""
+            result["visible_text"] = ""
+        result["visible_text_sample"] = result["visible_text"][:400]
         # IA symbol race (ia.symbol.valve, 8.3.8): a symbol that requested its
         # SVG layers while the session was still settling keeps an EMPTY,
         # visibility:hidden <svg> forever. Not a view defect -- the same view

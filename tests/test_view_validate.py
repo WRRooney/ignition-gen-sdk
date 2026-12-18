@@ -250,5 +250,106 @@ class TestValidateCmd(unittest.TestCase):
         self.assertIn("shorthand", res.output)
 
 
+class TestSteps(unittest.TestCase):
+    def test_parse_step_kinds(self):
+        from ignition_gen_sdk.validation.runtime import parse_step
+        self.assertEqual(parse_step("click:.row"), ("click", ".row", []))
+        self.assertEqual(parse_step("click:li:nth-child(2):ctrl"), ("click", "li:nth-child(2)", ["Control"]))
+        self.assertEqual(parse_step("click:.row:shift"), ("click", ".row", ["Shift"]))
+        self.assertEqual(parse_step('type:[data-x="a:b"] input:12:30'), ("type", '[data-x="a:b"] input', "12:30"))
+        self.assertEqual(parse_step("expect-text:Motor: running"), ("expect-text", "Motor: running"))
+        self.assertEqual(parse_step("shot:after-click"), ("shot", "after-click"))
+
+    def test_parse_step_rejects(self):
+        from ignition_gen_sdk.validation.runtime import parse_step
+        for bad in ("click", "click:", "hover:.x", "type:.x", "shot:../evil", "click::ctrl"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_step(bad)
+
+    def test_verdict_fails_on_step_failure(self):
+        from ignition_gen_sdk.validation.runtime import verdict
+        ok, reasons = verdict(dict(_CLEAN, step_failures=["expect-text: 'x' not found"]))
+        self.assertFalse(ok)
+        self.assertIn("step failed", reasons[0])
+
+    def test_run_steps_in_order_records_failures_and_shots(self):
+        from unittest.mock import MagicMock
+
+        from ignition_gen_sdk.validation.runtime import _run_steps
+        page = MagicMock()
+        page.inner_text.return_value = "hello world"
+        page.locator.return_value.first.click.side_effect = [None, Exception("Timeout 15000ms\nmore")]
+        failures, shots = _run_steps(page, [
+            ("click", ".a", ["Control"]), ("type", "input", "42"), ("expect-text", "hello"),
+            ("expect-text", "absent"), ("shot", "s1"), ("click", ".b", []),
+        ], "/tmp/out", 1000)
+        self.assertEqual(shots, ["/tmp/out/s1.png"])
+        self.assertEqual(failures, ["expect-text: 'absent' not found", "click:.b: Timeout 15000ms"])
+        page.locator.return_value.first.click.assert_any_call(modifiers=["Control"], timeout=1000)
+        page.locator.return_value.first.fill.assert_called_once_with("42", timeout=1000)
+
+    def test_validate_cmd_bad_step_exits_1(self):
+        from ignition_gen_sdk.cli import app
+        res = _runner().invoke(app, ["view", "validate", "--project", "Demo", "--step", "hover:.x"])
+        self.assertEqual(res.exit_code, 1, res.output)
+
+    def test_validate_cmd_passes_parsed_steps(self):
+        from ignition_gen_sdk.cli import app
+        with patch("ignition_gen_sdk.validation.runtime.validate", return_value=dict(_CLEAN)) as v:
+            res = _runner().invoke(app, ["view", "validate", "--project", "Demo",
+                                         "--step", "click:.a", "--step", "shot:one"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertEqual(v.call_args.kwargs["steps"], [("click", ".a", []), ("shot", "one")])
+        self.assertIsNone(v.call_args.kwargs["login"])
+
+
+class TestLogin(unittest.TestCase):
+    def test_login_url(self):
+        from ignition_gen_sdk.validation.runtime import login_url
+        self.assertEqual(login_url(f"{GATEWAY_URL}/data/perspective/client/Demo/pid/x"),
+                         f"{GATEWAY_URL}/data/perspective/login/Demo")
+        with self.assertRaises(ValueError):
+            login_url(f"{GATEWAY_URL}/web/home")
+
+    def test_login_missing_vars_exits_1_naming_vars(self):
+        import os
+
+        from ignition_gen_sdk.cli import app
+        env = {"IGNITION_API_TOKEN": "k:s", "IGNITION_VALIDATE_USER": "bob"}
+        with patch.dict(os.environ, env), patch("ignition_gen_sdk.validation.runtime.validate") as v:
+            os.environ.pop("IGNITION_VALIDATE_PASSWORD", None)
+            res = _runner().invoke(app, ["view", "validate", "--project", "Demo", "--login"])
+        self.assertEqual(res.exit_code, 1, res.output)
+        self.assertIn("IGNITION_VALIDATE_PASSWORD", res.output)
+        v.assert_not_called()
+
+    def test_login_creds_reach_validate_but_not_output(self):
+        import os
+
+        from ignition_gen_sdk.cli import app
+        env = {"IGNITION_API_TOKEN": "k:s", "IGNITION_VALIDATE_USER": "bob",
+               "IGNITION_VALIDATE_PASSWORD": "hunter2-secret"}
+        with patch.dict(os.environ, env), \
+                patch("ignition_gen_sdk.validation.runtime.validate", return_value=dict(_CLEAN)) as v:
+            res = _runner().invoke(app, ["view", "validate", "--project", "Demo", "--login"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertEqual(v.call_args.kwargs["login"], ("bob", "hunter2-secret"))
+        self.assertNotIn("hunter2-secret", res.output)
+
+    def test_login_flow_fills_form_and_hides_password_on_failure(self):
+        from unittest.mock import MagicMock
+
+        from ignition_gen_sdk.validation.runtime import RuntimeValidationError, _login
+        page = MagicMock()
+        page.wait_for_url.side_effect = Exception("timeout")
+        with self.assertRaises(RuntimeValidationError) as ctx:
+            _login(page, f"{GATEWAY_URL}/data/perspective/client/Demo", "bob", "hunter2-secret", 1000)
+        self.assertNotIn("hunter2-secret", str(ctx.exception))
+        page.goto.assert_called_once()
+        self.assertIn("/data/perspective/login/Demo", page.goto.call_args.args[0])
+        filled = [c.args for c in page.fill.call_args_list]
+        self.assertEqual(filled, [("input[name=username]", "bob"), ("input[name=password]", "hunter2-secret")])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -269,6 +269,22 @@ def write_cmd(
         return
 
 
+def _validate_login() -> tuple[str, str]:
+    """(user, password) for --login from Settings (env/.env). ValueError names
+    the missing VARIABLES only, never a value."""
+    try:
+        settings = Settings()  # type: ignore[call-arg]
+    except (FileNotFoundError, ValueError):
+        raise ValueError(
+            "--login could not load settings (check IGNITION_API_TOKEN and .env)."
+        ) from None
+    user, pw = settings.ignition_validate_user, settings.ignition_validate_password
+    missing = [n for n, v in (("IGNITION_VALIDATE_USER", user), ("IGNITION_VALIDATE_PASSWORD", pw)) if not v]
+    if missing:
+        raise ValueError(f"--login needs {' and '.join(missing)} in the environment or .env.")
+    return user, pw.get_secret_value()
+
+
 @view_app.command("validate")
 def validate_cmd(
     project: Annotated[
@@ -305,6 +321,23 @@ def validate_cmd(
         Path,
         typer.Option("--out", help="Screenshot output path."),
     ] = DEFAULT_STATE_DIR / "validate.png",
+    step: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--step",
+            help="Interaction run in order after load (repeatable): 'click:<css>[:ctrl|shift]', "
+            "'type:<css>:<text>', 'expect-text:<text>' (FAIL if absent), 'shot:<name>' "
+            "(<name>.png beside --out).",
+        ),
+    ] = None,
+    login: Annotated[
+        bool,
+        typer.Option(
+            "--login",
+            help="Sign in through the IdP form first, as IGNITION_VALIDATE_USER / "
+            "IGNITION_VALIDATE_PASSWORD (env or .env; never argv).",
+        ),
+    ] = False,
 ) -> None:
     """Render a Perspective view in headless Chrome and report RUNTIME health.
 
@@ -320,23 +353,35 @@ def validate_cmd(
     # NOTE: the docstring escapes '[' as '\\[' so Rich markup (Typer --help)
     # renders the literal '[runtime]' instead of silently eating the bracketed
     # token and printing `pip install -e '.'`.
-    from ..validation.runtime import RuntimeValidationError, client_url, validate, verdict, warnings
+    from ..validation.runtime import (
+        RuntimeValidationError,
+        client_url,
+        login_url,
+        parse_step,
+        validate,
+        verdict,
+        warnings,
+    )
 
     try:
         target = client_url(base, project=project, page=page, client_path=client_path, url=url)
+        steps = [parse_step(s) for s in step or []]
+        creds = _validate_login() if login else None
+        if creds:
+            login_url(target)  # fail early on a non-client URL
     except ValueError as e:
         render_error(e, no_color=False)
         raise typer.Exit(code=1) from None
 
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
-        result = validate(target, str(out))
+        result = validate(target, str(out), steps=steps, login=creds)
     except RuntimeValidationError as e:
         # Missing optional dep — exit 2 distinguishes "couldn't run" from "view failed".
         render_error(e, no_color=False)
         raise typer.Exit(code=2) from None
 
-    printable = {k: v for k, v in result.items() if k != "visible_text_sample"}
+    printable = {k: v for k, v in result.items() if k not in ("visible_text_sample", "visible_text")}
     typer.echo(json.dumps(printable, indent=2))
 
     for w in warnings(result):
