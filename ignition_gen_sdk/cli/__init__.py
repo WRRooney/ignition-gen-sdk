@@ -18,6 +18,7 @@ from .cmd_icons import icons_app
 from .cmd_logs import logs_cmd
 from .cmd_openapi import openapi_app
 from .cmd_page import page_app
+from .cmd_probe import probe_app
 from .cmd_provider import provider_app
 from .cmd_session_props import session_props_app
 from .cmd_style_class import style_class_app
@@ -59,6 +60,7 @@ app.add_typer(component_app, name="component", help="Component palette: list.")
 app.add_typer(openapi_app, name="openapi", help="Gateway OpenAPI spec: fetch, gen, docs.")
 app.add_typer(tools_app, name="tools", help="Project tools in .ign_tools/: list, run.")
 app.add_typer(builtins_app, name="builtins", help="8.3 function catalog: refresh, audit.")
+app.add_typer(probe_app, name="probe", help="Run a gateway-scope Jython snippet via a throwaway view (CAN WRITE).")
 app.add_typer(icons_app, name="icons", help="Perspective icon sprites: list.")
 app.command("api", help="Generic Ignition HTTP API call (curl-like).")(api_cmd)
 app.command("diff")(diff_cmd)

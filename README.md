@@ -94,6 +94,7 @@ module paths work but may move between minor versions.
 | `openapi` | fetch (refresh the spec), gen, docs | `.ign/` |
 | `diff`, `logs`, `component` | read-only | — |
 | `tools` | list, run — your own generators in `.ign_tools/` | whatever they do |
+| `probe` | run — a Jython snippet in gateway scope via a throwaway view (NOT read-only: the snippet can write) | temp view + page, always removed |
 | `builtins` | audit (unknown `system.*`/expression calls), refresh | — |
 | `icons` | list glyphs a Perspective module actually ships | — |
 

@@ -1,0 +1,120 @@
+"""ign probe run: the throwaway view/page are ALWAYS cleaned up, the page-config
+comes back byte-identical, and the output round-trips through the label."""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from typer.testing import CliRunner
+
+from ignition_gen_sdk.cli import app
+from ignition_gen_sdk.cli.cmd_probe import decode_output, probe_view, transform_code
+
+PC = "com.inductiveautomation.perspective/page-config"
+PC_JSON = '{\n  "pages": {\n    "/": {\n      "viewPath": "Home"\n    }\n  }\n}'
+
+
+def _label(out: dict) -> str:
+    return "junk IGNPROBE[" + base64.b64encode(json.dumps(out).encode()).decode() + "]IGNPROBE junk"
+
+
+@pytest.fixture
+def gw(tmp_path, monkeypatch):
+    proj = tmp_path / "projects" / "Demo"
+    (proj / PC).mkdir(parents=True)
+    (proj / "project.json").write_text('{"parent": ""}')
+    (proj / PC / "config.json").write_text(PC_JSON)
+    (proj / PC / "resource.json").write_text('{"keep": "me"}')
+    monkeypatch.setenv("IGNITION_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("IGNITION_API_TOKEN", "k:s")
+    monkeypatch.setenv("IGNITION_PROJECT", "Demo")
+    with patch("ignition_gen_sdk.cli.cmd_probe.ScanClient") as scan:
+        yield proj, scan
+
+
+def _run(tmp_path, script="return 1", **validate_kw):
+    f = tmp_path / "s.py"
+    f.write_text(script)
+    with patch("ignition_gen_sdk.validation.runtime.validate", **validate_kw) as v:
+        res = CliRunner().invoke(app, ["probe", "run", "--script", str(f), "--out", str(tmp_path / "p.png")])
+    return res, v
+
+
+def _assert_clean(proj: Path):
+    assert not (proj / "com.inductiveautomation.perspective/views/_ignProbe").exists()
+    assert (proj / PC / "config.json").read_text() == PC_JSON
+    assert (proj / PC / "resource.json").read_text() == '{"keep": "me"}'
+
+
+def test_transform_wraps_body_and_view_validates():
+    code = transform_code("    x = 1\n    return x\n")
+    assert "\t\tx = 1\n\t\treturn x" in code  # dedented, then nested under _probe
+    assert probe_view("return 1").root.children[0].type == "ia.display.label"
+
+
+def test_decode_output():
+    assert decode_output(_label({"ok": True, "result": [1]})) == {"ok": True, "result": [1]}
+    assert decode_output("nothing here") is None
+
+
+def test_run_prints_log_and_result_then_cleans_up(gw, tmp_path):
+    proj, scan = gw
+    seen = {}
+
+    def fake_validate(url, out, steps):
+        cfg = json.loads((proj / PC / "config.json").read_text())
+        seen["url"], seen["pages"] = url, cfg["pages"]
+        return {"visible_text": _label({"ok": True, "result": {"a": 1}, "log": ["hi"]})}
+
+    res, _ = _run(tmp_path, side_effect=fake_validate)
+    assert res.exit_code == 0, res.output
+    assert "log: hi" in res.output and '"a": 1' in res.output
+    probe_url = [u for u in seen["pages"] if u != "/"][0]
+    assert seen["url"].endswith("/data/perspective/client/Demo" + probe_url)
+    assert "/" in seen["pages"]  # existing routes kept while probing
+    _assert_clean(proj)
+    assert scan.return_value.__enter__.return_value.scan_projects.call_count == 2
+
+
+def test_run_cleans_up_when_render_raises(gw, tmp_path):
+    proj, _ = gw
+    res, _ = _run(tmp_path, side_effect=KeyError("boom"))
+    assert res.exit_code != 0
+    _assert_clean(proj)
+
+
+def test_run_script_error_exits_1(gw, tmp_path):
+    proj, _ = gw
+    res, _ = _run(tmp_path, return_value={"visible_text": _label({"ok": False, "error": "Traceback: x", "log": []})})
+    assert res.exit_code == 1 and "Traceback: x" in res.output
+    _assert_clean(proj)
+
+
+def test_refuses_child_without_own_page_config(gw, tmp_path):
+    proj, _ = gw
+    (proj / "project.json").write_text('{"parent": "Base"}')
+    for f in (proj / PC).iterdir():
+        f.unlink()
+    res, v = _run(tmp_path)
+    assert res.exit_code == 1 and "Base" in res.output
+    v.assert_not_called()
+
+
+def test_inheritable_project_renders_through_runnable_child(gw, tmp_path):
+    proj, _ = gw
+    (proj / "project.json").write_text('{"parent": "", "inheritable": true}')
+    for name, meta in (("Child", '{"parent": "Demo"}'), ("Other", '{"parent": "X"}')):
+        (proj.parent / name).mkdir()
+        (proj.parent / name / "project.json").write_text(meta)
+    res, v = _run(tmp_path, return_value={"visible_text": _label({"ok": True, "result": 1, "log": []})})
+    assert res.exit_code == 0, res.output
+    assert "/data/perspective/client/Child/_ign-probe-" in v.call_args.args[0]
+    _assert_clean(proj)
+
+
+def test_help_warns_it_can_write():
+    res = CliRunner().invoke(app, ["probe", "run", "--help"])
+    assert res.exit_code == 0 and "NOT read-only" in res.output
