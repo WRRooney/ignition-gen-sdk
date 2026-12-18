@@ -16,7 +16,8 @@ Commands:
   ``meta_*`` layer), siblings untouched (disk; ``--dry-run``).
 - ``udt-instance`` — author UDT INSTANCES into a tag folder's ``udts.json``
   (disk; ``--dry-run``).
-- ``delete`` — delete a tag/instance/folder.
+- ``delete`` — delete a tag/instance/folder (disk, or ``--backend api`` live).
+- ``cleanup-marker`` — remove the empty ``unary-resource.json`` a delete leaves.
 
 Disk-write verbs (``udt-type``, ``udt-instance``, ``push --backend disk``)
 take the gateway's config scan lock around write+scan when ``--scan`` is on
@@ -1261,6 +1262,22 @@ def delete_cmd(
             ),
         ),
     ] = True,
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            help=(
+                "'disk' (default): remove the files, then scan. 'api': delete LIVE on the "
+                "running gateway with system.tag.deleteTags (8.3 has no REST tag delete, so "
+                "it runs through `ign probe`: same token, needs the runtime extra). Use "
+                "'api' for tags made by tags/import or a script."
+            ),
+        ),
+    ] = "disk",
+    project: Annotated[
+        Optional[str],
+        typer.Option("--project", help="--backend api: project hosting the probe view (default IGNITION_PROJECT)."),
+    ] = None,
 ) -> None:
     """Delete a tag-definition (or tag-type-definition) directory, or named tags in it.
 
@@ -1278,6 +1295,12 @@ def delete_cmd(
             no_color=False,
         )
         raise typer.Exit(code=1)
+    if backend not in ("disk", "api"):
+        render_error(ValueError(f"--backend must be 'disk' or 'api' (got {backend!r})."), no_color=False)
+        raise typer.Exit(code=1)
+    if backend == "api":
+        _delete_live(provider, path, kind, name or [], dry_run, project)
+        return
 
     if name:
         _delete_by_name(provider, path, name, kind, dry_run, scan)
@@ -1346,6 +1369,80 @@ def delete_cmd(
         )
 
 
+def live_tag_root(provider: str, path: str, kind: str) -> str:
+    """The gateway tag path for --provider/--path (pure): ``[p]a/b`` or ``[p]_types_/a/b``."""
+    segs = [p for p in path.split("/") if p]
+    if kind == "type":
+        segs.insert(0, "_types_")
+    return f"[{provider}]" + "/".join(segs)
+
+
+def live_delete_script(root: str, patterns: List[str], dry_run: bool) -> str:
+    """Probe body deleting ``root`` (or its children matching ``patterns``, case-
+    insensitive wildcards) with system.tag.deleteTags (pure). Inputs travel as
+    base64 JSON, so no tag name can break out of a string literal."""
+    import base64
+
+    args = base64.b64encode(json.dumps(
+        {"root": root, "patterns": [p.lower() for p in patterns], "dryRun": dry_run}).encode()).decode()
+    return "\n".join([
+        "import base64, fnmatch",
+        f"a = system.util.jsonDecode(base64.b64decode('{args}').decode('utf-8'))",
+        "root, pats = a['root'], list(a['patterns'])",
+        "if pats:",
+        "\tpaths = [unicode(r['fullPath']) for r in system.tag.browse(root).getResults()",
+        "\t\tif any(fnmatch.fnmatchcase(unicode(r['name']).lower(), p) for p in pats)]",
+        "else:",
+        "\tpaths = [root] if system.tag.exists(root) else []",
+        "if a['dryRun'] or not paths:",
+        "\treturn {'paths': paths}",
+        "q = system.tag.deleteTags(paths)",
+        "return {'paths': paths, 'good': [x.isGood() for x in q], 'quality': [unicode(x) for x in q]}",
+    ])
+
+
+def _delete_live(
+    provider: str, path: str, kind: str, patterns: List[str], dry_run: bool, project: Optional[str]
+) -> None:
+    """``ign tag delete --backend api``: system.tag.deleteTags on the running gateway."""
+    from .cmd_probe import ProbeError, run_probe
+
+    if not path.strip("/") and not patterns:
+        render_error(ValueError("--backend api refuses to delete a provider root; pass --path or --name."),
+                     no_color=False)
+        raise typer.Exit(code=1)
+    try:
+        settings = Settings()  # type: ignore[call-arg]
+    except (FileNotFoundError, ValueError):
+        render_error(AuthMissingError("check that IGNITION_API_TOKEN is set"), no_color=False)
+        raise typer.Exit(code=1) from None
+    root = live_tag_root(provider, path, kind)
+    try:
+        out = run_probe(settings, live_delete_script(root, patterns, dry_run), project)
+    except (ProbeError, ValueError) as e:
+        render_error(e, no_color=False)
+        raise typer.Exit(code=getattr(e, "code", 1)) from None
+    if not out.get("ok"):
+        typer.echo(out.get("error", "probe failed"), err=True)
+        raise typer.Exit(code=1)
+    res = out.get("result") or {}
+    paths = res.get("paths") or []
+    if not paths:
+        render_error(TagNotFoundError(
+            f"no live tag at {root}" + (f" matches {', '.join(patterns)}" if patterns else "")), no_color=False)
+        raise typer.Exit(code=1)
+    if dry_run:
+        for p in paths:
+            typer.echo(f"Would delete: {p}")
+        return
+    failed = False
+    for p, good, q in zip(paths, res.get("good") or [], res.get("quality") or []):
+        typer.echo(f"Deleted: {p}" if good else f"FAILED: {p} ({q})", err=not good)
+        failed = failed or not good
+    if failed:
+        raise typer.Exit(code=1)
+
+
 def _delete_by_name(
     provider: str, path: str, patterns: List[str], kind: str, dry_run: bool, scan: bool
 ) -> None:
@@ -1379,3 +1476,43 @@ def _delete_by_name(
             f"is on disk but Designer may not see it until the next scan tick. Reason: {e}",
             err=True,
         )
+
+
+@tag_app.command("cleanup-marker")
+def cleanup_marker_cmd(
+    provider: Annotated[str, typer.Option("--provider", help="Tag provider name.")],
+    path: Annotated[str, typer.Option("--path", help="Folder under the provider (e.g. 'UserDefined').")],
+    kind: Annotated[
+        str, typer.Option("--kind", help="'type' (tag-type-definition, default) or 'instance' (tag-definition).")
+    ] = "type",
+    dry_run: Annotated[bool, typer.Option("--dry-run/--no-dry-run", help="Check and print; remove nothing.")] = False,
+    scan: Annotated[bool, typer.Option("--scan/--no-scan", help="POST scan/config after removing. Default: scan.")] = True,
+) -> None:
+    """Remove the EMPTY unary-resource.json marker a type/tag delete leaves behind.
+
+    Targets config/resources/core/ignition/tag-type-definition/<provider>/<path>/
+    unary-resource.json (``--kind instance``: tag-definition). Refuses unless the
+    file is the bare marker (``"files": []``) and the folder holds no tags.json /
+    udts.json; removes the folder too when it is left empty. Then scans.
+    """
+    if kind not in ("instance", "type"):
+        render_error(ValueError(f"--kind must be one of 'instance', 'type' (got {kind!r})."), no_color=False)
+        raise typer.Exit(code=1)
+    try:
+        settings = Settings()  # type: ignore[call-arg]
+    except (FileNotFoundError, ValueError):
+        render_error(AuthMissingError("check that IGNITION_API_TOKEN is set"), no_color=False)
+        raise typer.Exit(code=1) from None
+    try:
+        marker = DiskBackend(settings).delete_empty_marker(provider, path, kind=kind, dry_run=dry_run)
+    except (TagNotFoundError, ValueError) as e:
+        render_error(e, no_color=False)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"{'Would delete' if dry_run else 'Deleted'}: {marker}")
+    if dry_run or not scan:
+        return
+    try:
+        with ScanClient(settings) as scan_client:
+            scan_client.scan_config()
+    except ScanWarning as e:
+        typer.echo(f"WARNING: gateway scan failed after deleting {marker}: {e}", err=True)
