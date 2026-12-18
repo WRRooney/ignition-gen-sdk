@@ -118,3 +118,44 @@ def test_inheritable_project_renders_through_runnable_child(gw, tmp_path):
 def test_help_warns_it_can_write():
     res = CliRunner().invoke(app, ["probe", "run", "--help"])
     assert res.exit_code == 0 and "NOT read-only" in res.output
+
+
+def test_load_view_custom_json_file_and_view_json(tmp_path):
+    from ignition_gen_sdk.cli.cmd_probe import load_view_custom
+    assert load_view_custom('{"catalog": {"a": 1}}') == {"catalog": {"a": 1}}
+    f = tmp_path / "c.json"
+    f.write_text('{"x": [1]}')
+    assert load_view_custom(str(f)) == {"x": [1]}
+    f.write_text('{"custom": {"cat": 2}, "params": {}, "root": {"type": "ia.container.flex"}}')
+    assert load_view_custom(str(f)) == {"cat": 2}
+    for bad in ("[1]", "nope.json", "{bad"):
+        with pytest.raises(ValueError):
+            load_view_custom(bad)
+
+
+def test_view_custom_seeds_probe_view(gw, tmp_path):
+    proj, _ = gw
+    seen = {}
+
+    def fake_validate(url, out, steps):
+        views = proj / "com.inductiveautomation.perspective/views/_ignProbe"
+        seen["custom"] = json.loads(next(views.rglob("view.json")).read_text())["custom"]
+        return {"visible_text": _label({"ok": True, "result": 1, "log": []})}
+
+    f = tmp_path / "s.py"
+    f.write_text("return self.view.custom.cat")
+    with patch("ignition_gen_sdk.validation.runtime.validate", side_effect=fake_validate):
+        res = CliRunner().invoke(app, ["probe", "run", "--script", str(f), "--out", str(tmp_path / "p.png"),
+                                       "--view-custom", '{"cat": {"k": 1}}'])
+    assert res.exit_code == 0, res.output
+    assert seen["custom"] == {"cat": {"k": 1}}
+    _assert_clean(proj)
+
+
+def test_bad_view_custom_exits_1_before_writing(gw, tmp_path):
+    f = tmp_path / "s.py"
+    f.write_text("return 1")
+    with patch("ignition_gen_sdk.validation.runtime.validate") as v:
+        res = CliRunner().invoke(app, ["probe", "run", "--script", str(f), "--view-custom", "[1]"])
+    assert res.exit_code == 1
+    v.assert_not_called()

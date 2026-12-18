@@ -70,10 +70,13 @@ def transform_code(script: str) -> str:
     return "\n".join("\t" + line for line in lines)
 
 
-def probe_view(script: str) -> View:
-    """The throwaway view: one label whose text binding runs the snippet (pure)."""
+def probe_view(script: str, custom: dict | None = None) -> View:
+    """The throwaway view: one label whose text binding runs the snippet (pure).
+
+    ``custom`` seeds view.custom, so the snippet can read ``self.view.custom.X``
+    (e.g. catalogs a library function expects)."""
     return View.model_validate({
-        "custom": {}, "params": {}, "props": {},
+        "custom": custom or {}, "params": {}, "props": {},
         "root": {
             "type": "ia.container.flex", "meta": {"name": "root"},
             "props": {"direction": "column"},
@@ -125,66 +128,56 @@ def _scan(settings: Settings) -> None:
         typer.echo(f"WARNING: gateway scan failed: {e}", err=True)
 
 
-@probe_app.command("run")
-def run_cmd(
-    script: Annotated[
-        Path, typer.Option("--script", help="Jython file: a function BODY (may `return` and call `log(...)`).")
-    ],
-    project: Annotated[
-        str | None,
-        typer.Option("--project", help="Project that hosts the throwaway view + page "
-                     "(default IGNITION_PROJECT). Must own its page-config if it has a parent. "
-                     "An inheritable project renders through a runnable child."),
-    ] = None,
-    out: Annotated[
-        Path, typer.Option("--out", help="Screenshot output path.")
-    ] = DEFAULT_STATE_DIR / "probe.png",
-) -> None:
-    """Run a Jython snippet in GATEWAY scope and print its return value + log lines.
+class ProbeError(Exception):
+    """A probe that could not run or produced no output; ``code`` is the exit code."""
 
-    WARNING: NOT read-only. The snippet is arbitrary gateway-scope code and can
-    write tags, databases and files. Use it to ask the gateway questions
-    (e.g. `return [str(r['fullPath']) for r in system.tag.browse('[default]')]`).
+    def __init__(self, msg: str, code: int = 1):
+        super().__init__(msg)
+        self.code = code
 
-    Writes a throwaway view + page in --project, renders it headless (through
-    a runnable child when --project is inheritable), then
-    ALWAYS deletes the view, restores the page-config exactly, and scans.
-    Return plain Python data; Java objects fall back to unicode(). Needs the
-    'runtime' extra (Playwright).
-    """
+
+def load_view_custom(spec: str) -> dict:
+    """``--view-custom``: inline JSON object, or a file holding one; a view.json
+    file contributes its ``custom`` block (pure apart from the read). ValueError."""
+    path = Path(spec)
+    text = path.read_text(encoding="utf-8") if not spec.lstrip().startswith("{") and path.is_file() else spec
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"--view-custom is neither a JSON object nor a readable file: {e}") from None
+    if isinstance(data, dict) and "root" in data and isinstance(data.get("custom"), dict):
+        data = data["custom"]  # a whole view.json
+    if not isinstance(data, dict):
+        raise ValueError("--view-custom must be a JSON object")
+    return data
+
+
+def run_probe(settings: Settings, script: str, project: str | None = None,
+              out: Path = DEFAULT_STATE_DIR / "probe.png", custom: dict | None = None) -> dict:
+    """Run ``script`` through a throwaway view; return its {ok, result|error, log}.
+
+    ALWAYS deletes the view, restores the page-config byte-identical, and scans.
+    Raises ProbeError (or ValueError for a bad project)."""
     from ..validation.runtime import RuntimeValidationError, client_url, validate
 
-    try:
-        view = probe_view(script.read_text(encoding="utf-8"))
-    except OSError as e:
-        render_error(ValueError(f"--script could not be read: {e}"), no_color=False)
-        raise typer.Exit(code=1) from None
-    try:
-        settings = Settings()  # type: ignore[call-arg]
-    except (FileNotFoundError, ValueError):
-        render_error(AuthMissingError("check that IGNITION_API_TOKEN is set"), no_color=False)
-        raise typer.Exit(code=1) from None
+    view = probe_view(script, custom)
     project = project or settings.ignition_default_project
     backend = ProjectDiskBackend(settings)
-
     try:
         pc_dir = backend._project_page_config_dir(project, create=False)
         page_config = backend.read_page_config(project)
         client_project = run_project(pc_dir.parents[2], project)
-    except (ProjectNotFoundError, ValueError) as e:
-        render_error(e, no_color=False)
-        raise typer.Exit(code=1) from None
+    except ProjectNotFoundError as e:
+        raise ProbeError(str(e)) from None
     # raw bytes, so the restore is byte-identical (no git churn in the gateway repo)
     saved = {n: (pc_dir / n).read_bytes() for n in ("config.json", "resource.json") if (pc_dir / n).is_file()}
     if "config.json" not in saved:
         parent = json.loads((pc_dir.parent.parent / "project.json").read_text(encoding="utf-8")).get("parent")
         if parent:
             # a child's own page-config shadows ALL inherited routes while it exists
-            render_error(ValueError(
+            raise ProbeError(
                 f"{project!r} inherits its page-config from {parent!r}; probing it would hide "
-                f"those routes for every session. Use --project {parent!r} (or a project that owns one)."
-            ), no_color=False)
-            raise typer.Exit(code=1)
+                f"those routes for every session. Use --project {parent!r} (or a project that owns one).")
 
     token = uuid.uuid4().hex[:8]
     view_path, url = f"_ignProbe/p{token}", f"/_ign-probe-{token}"
@@ -204,8 +197,7 @@ def run_cmd(
                 break
             time.sleep(_RETRY_S)
     except RuntimeValidationError as e:
-        render_error(e, no_color=False)
-        raise typer.Exit(code=2) from None
+        raise ProbeError(str(e), code=2) from None
     finally:
         try:
             backend.delete_view(project, view_path)
@@ -220,11 +212,61 @@ def run_cmd(
 
     output = decode_output(result.get("visible_text", "")) if result else None
     if output is None:
-        render_error(ValueError(
+        raise ProbeError(
             f"no probe output on the page (screenshot: {out}). The transform may have failed "
-            f"to compile; check `ign logs --min-level ERROR`."
-        ), no_color=False)
-        raise typer.Exit(code=1)
+            f"to compile; check `ign logs --min-level ERROR`.")
+    return output
+
+
+@probe_app.command("run")
+def run_cmd(
+    script: Annotated[
+        Path, typer.Option("--script", help="Jython file: a function BODY (may `return` and call `log(...)`).")
+    ],
+    project: Annotated[
+        str | None,
+        typer.Option("--project", help="Project that hosts the throwaway view + page "
+                     "(default IGNITION_PROJECT). Must own its page-config if it has a parent. "
+                     "An inheritable project renders through a runnable child."),
+    ] = None,
+    out: Annotated[
+        Path, typer.Option("--out", help="Screenshot output path.")
+    ] = DEFAULT_STATE_DIR / "probe.png",
+    view_custom: Annotated[
+        str | None,
+        typer.Option("--view-custom", help="Seed the probe view's view.custom: a JSON object, a file "
+                     "holding one, or a view.json file (its custom block). The snippet reads "
+                     "self.view.custom.<name>."),
+    ] = None,
+) -> None:
+    """Run a Jython snippet in GATEWAY scope and print its return value + log lines.
+
+    WARNING: NOT read-only. The snippet is arbitrary gateway-scope code and can
+    write tags, databases and files. Use it to ask the gateway questions
+    (e.g. `return [str(r['fullPath']) for r in system.tag.browse('[default]')]`).
+
+    Writes a throwaway view + page in --project, renders it headless (through
+    a runnable child when --project is inheritable), then
+    ALWAYS deletes the view, restores the page-config exactly, and scans.
+    Return plain Python data; Java objects fall back to unicode(). Needs the
+    'runtime' extra (Playwright).
+    """
+    try:
+        text = script.read_text(encoding="utf-8")
+        custom = load_view_custom(view_custom) if view_custom else None
+    except (OSError, ValueError) as e:
+        render_error(ValueError(f"bad input: {e}"), no_color=False)
+        raise typer.Exit(code=1) from None
+    try:
+        settings = Settings()  # type: ignore[call-arg]
+    except (FileNotFoundError, ValueError):
+        render_error(AuthMissingError("check that IGNITION_API_TOKEN is set"), no_color=False)
+        raise typer.Exit(code=1) from None
+    try:
+        output = run_probe(settings, text, project, out, custom)
+    except (ProbeError, ValueError) as e:
+        render_error(e, no_color=False)
+        raise typer.Exit(code=getattr(e, "code", 1)) from None
     for line in output.get("log") or []:
         typer.echo(f"log: {line}")
     if not output.get("ok"):
