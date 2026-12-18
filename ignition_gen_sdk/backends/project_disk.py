@@ -483,6 +483,16 @@ class ProjectDiskBackend:
         css = self._project_stylesheet_dir(project) / "stylesheet.css"
         return css.read_text(encoding="utf-8") if css.is_file() else ""
 
+    def read_stylesheet_block(self, project: str, marker: str) -> str | None:
+        """``marker``'s block, delimiters included, exactly as
+        :meth:`write_stylesheet_block` wrote it; None when absent."""
+        existing = self.read_stylesheet(project)
+        begin, end = _stylesheet_block_delims(existing, marker)
+        if begin not in existing or end not in existing:
+            return None
+        rest = existing.split(begin, 1)[1]
+        return begin + rest.split(end, 1)[0] + end
+
     def write_stylesheet_block(self, project: str, marker: str, css: str) -> Path:
         """Upsert an ign-owned block inside the project's stylesheet.css.
 
