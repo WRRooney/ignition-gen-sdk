@@ -259,10 +259,13 @@ class TestSteps(unittest.TestCase):
         self.assertEqual(parse_step('type:[data-x="a:b"] input:12:30'), ("type", '[data-x="a:b"] input', "12:30"))
         self.assertEqual(parse_step("expect-text:Motor: running"), ("expect-text", "Motor: running"))
         self.assertEqual(parse_step("shot:after-click"), ("shot", "after-click"))
+        self.assertEqual(parse_step("hover:.row:hover"), ("hover", ".row:hover"))
+        self.assertEqual(parse_step("press:Enter"), ("press", "Enter", ""))
+        self.assertEqual(parse_step("press:Control+a:input.x"), ("press", "Control+a", "input.x"))
 
     def test_parse_step_rejects(self):
         from ignition_gen_sdk.validation.runtime import parse_step
-        for bad in ("click", "click:", "hover:.x", "type:.x", "shot:../evil", "click::ctrl"):
+        for bad in ("click", "click:", "hover:", "press:", "press::.x", "drag:.x", "type:.x", "shot:../evil", "click::ctrl"):
             with self.assertRaises(ValueError, msg=bad):
                 parse_step(bad)
 
@@ -281,8 +284,12 @@ class TestSteps(unittest.TestCase):
         page.locator.return_value.first.click.side_effect = [None, Exception("Timeout 15000ms\nmore")]
         failures, shots = _run_steps(page, [
             ("click", ".a", ["Control"]), ("type", "input", "42"), ("expect-text", "hello"),
-            ("expect-text", "absent"), ("shot", "s1"), ("click", ".b", []),
+            ("expect-text", "absent"), ("shot", "s1"), ("hover", ".h"), ("press", "Enter", ""),
+            ("press", "Tab", "input"), ("click", ".b", []),
         ], "/tmp/out", 1000)
+        page.locator.return_value.first.hover.assert_called_once_with(timeout=1000)
+        page.keyboard.press.assert_called_once_with("Enter")
+        page.locator.return_value.first.press.assert_called_once_with("Tab", timeout=1000)
         self.assertEqual(shots, ["/tmp/out/s1.png"])
         self.assertEqual(failures, ["expect-text: 'absent' not found", "click:.b: Timeout 15000ms"])
         page.locator.return_value.first.click.assert_any_call(modifiers=["Control"], timeout=1000)
@@ -290,7 +297,7 @@ class TestSteps(unittest.TestCase):
 
     def test_validate_cmd_bad_step_exits_1(self):
         from ignition_gen_sdk.cli import app
-        res = _runner().invoke(app, ["view", "validate", "--project", "Demo", "--step", "hover:.x"])
+        res = _runner().invoke(app, ["view", "validate", "--project", "Demo", "--step", "drag:.x"])
         self.assertEqual(res.exit_code, 1, res.output)
 
     def test_validate_cmd_passes_parsed_steps(self):

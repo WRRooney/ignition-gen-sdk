@@ -326,7 +326,8 @@ def validate_cmd(
         typer.Option(
             "--step",
             help="Interaction run in order after load (repeatable): 'click:<css>[:ctrl|shift]', "
-            "'type:<css>:<text>', 'expect-text:<text>' (FAIL if absent), 'shot:<name>' "
+            "'type:<css>:<text>', 'hover:<css>', 'press:<key>[:<css>]' (Playwright key, e.g. Enter; "
+            "focused element when no css), 'expect-text:<text>' (FAIL if absent), 'shot:<name>' "
             "(<name>.png beside --out).",
         ),
     ] = None,

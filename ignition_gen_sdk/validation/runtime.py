@@ -215,6 +215,8 @@ def parse_step(spec: str) -> tuple:
     ``type:<css>:<text>``        -> ("type", css, text)
     ``expect-text:<text>``       -> ("expect-text", text)
     ``shot:<name>``              -> ("shot", name)
+    ``hover:<css>``              -> ("hover", css)
+    ``press:<key>[:<css>]``      -> ("press", key, css or "")  key per Playwright, e.g. Enter, Control+a
     """
     import re
 
@@ -241,7 +243,14 @@ def parse_step(spec: str) -> tuple:
         if not re.fullmatch(_SHOT_NAME_RE, rest):
             raise ValueError(f"bad --step {spec!r}: shot name must be 1-64 of A-Z a-z 0-9 . _ -")
         return ("shot", rest)
-    raise ValueError(f"bad --step {spec!r}: kind must be click, type, expect-text or shot")
+    if kind == "hover":
+        return ("hover", rest)
+    if kind == "press":
+        key, _, css = rest.partition(":")
+        if not key:
+            raise ValueError(f"bad --step {spec!r}: empty key")
+        return ("press", key, css)
+    raise ValueError(f"bad --step {spec!r}: kind must be click, type, hover, press, expect-text or shot")
 
 
 def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tuple[list[str], list[str]]:
@@ -262,6 +271,15 @@ def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tupl
                 box = page.locator(step[1]).first
                 box.fill(step[2], timeout=timeout_ms)
                 box.blur()  # text fields commit on blur
+                page.wait_for_timeout(500)
+            elif kind == "hover":
+                page.locator(step[1]).first.hover(timeout=timeout_ms)
+                page.wait_for_timeout(500)
+            elif kind == "press":
+                if step[2]:
+                    page.locator(step[2]).first.press(step[1], timeout=timeout_ms)
+                else:
+                    page.keyboard.press(step[1])  # whatever has focus
                 page.wait_for_timeout(500)
             elif kind == "expect-text":
                 if not _wait_for_text(page, step[1], timeout_ms):
