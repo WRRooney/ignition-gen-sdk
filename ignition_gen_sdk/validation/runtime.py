@@ -220,7 +220,7 @@ def parse_step(spec: str) -> tuple:
     """Parse one ``--step`` spec into a tuple (pure). Raises ValueError.
 
     ``click:<css>[:ctrl|shift]`` -> ("click", css, modifiers)
-    ``type:<css>:<text>``        -> ("type", css, text)
+    ``type:<css>:<text>``        -> ("type", css, text)  click, select all, key text, Tab
     ``expect-text:<text>``       -> ("expect-text", text)
     ``shot:<name>``              -> ("shot", name)
     ``hover:<css>``              -> ("hover", css)
@@ -228,6 +228,9 @@ def parse_step(spec: str) -> tuple:
     ``time:<label>:<css>[:<q>]`` -> ("time", label, css, cls, text)  q = ``.<class>`` or text;
                                     the LAST top-level ':' starts q, so a css ending in a
                                     pseudo-class (li:first-child) needs a q
+    ``wait:<css>[:<q>]``         -> ("wait", css, cls, text)  until visible (q as for time);
+                                    timeout is a failure
+    ``wait:<ms>``                -> ("wait", ms)  fixed pause
     """
     import re
 
@@ -265,12 +268,38 @@ def parse_step(spec: str) -> tuple:
         label, _, rest = rest.partition(":")
         if not re.fullmatch(_SHOT_NAME_RE, label):
             raise ValueError(f"bad --step {spec!r}: time label must be 1-64 of A-Z a-z 0-9 . _ -")
-        colons = _top_colons(rest)
-        css, q = (rest[:colons[-1]], rest[colons[-1] + 1:]) if colons else (rest, "")
-        if not css or (q.startswith(".") and len(q) == 1):
-            raise ValueError(f"bad --step {spec!r}: expected 'time:<label>:<css>[:.<class>|:<text>]'")
-        return ("time", label, css, q[1:] if q.startswith(".") else "", "" if q.startswith(".") else q)
-    raise ValueError(f"bad --step {spec!r}: kind must be click, type, hover, press, expect-text, shot or time")
+        return ("time", label, *_match_spec(spec, rest, "time:<label>:"))
+    if kind == "wait":
+        if rest.isdigit():
+            return ("wait", int(rest))
+        return ("wait", *_match_spec(spec, rest, "wait:"))
+    raise ValueError(
+        f"bad --step {spec!r}: kind must be click, type, hover, press, expect-text, shot, time or wait")
+
+
+def _match_spec(spec: str, rest: str, head: str) -> tuple[str, str, str]:
+    """``<css>[:.<class>|:<text>]`` -> (css, cls, text); the LAST top-level ':'
+    starts the qualifier (pure). Raises ValueError."""
+    colons = _top_colons(rest)
+    css, q = (rest[:colons[-1]], rest[colons[-1] + 1:]) if colons else (rest, "")
+    if not css or (q.startswith(".") and len(q) == 1):
+        raise ValueError(f"bad --step {spec!r}: expected '{head}<css>[:.<class>|:<text>]'")
+    return css, q[1:] if q.startswith(".") else "", "" if q.startswith(".") else q
+
+
+def _wait_match(page, css: str, cls: str, text: str, timeout_ms: int) -> str:
+    """Wait until css (and the class / text) is visible; '' or what failed."""
+    loc = page.locator(css)
+    if cls:
+        loc = loc.and_(page.locator(f".{cls}"))
+    if text:
+        loc = loc.filter(has_text=text)
+    try:
+        loc.first.wait_for(state="visible", timeout=timeout_ms)
+        return ""
+    except Exception:  # noqa: BLE001 - Playwright timeout
+        want = f"{css}" + (f" .{cls}" if cls else "") + (f" {text!r}" if text else "")
+        return f"{want} not matched within {timeout_ms} ms"
 
 
 def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tuple[list[str], list[str], dict]:
@@ -296,9 +325,14 @@ def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tupl
                 mark = time.monotonic()
                 page.wait_for_timeout(settle)  # Perspective round-trip
             elif kind == "type":
-                box = page.locator(step[1]).first
-                box.fill(step[2], timeout=timeout_ms)
-                box.blur()  # text fields commit on blur
+                # Do what a user does: Perspective fields commit on a real blur, and a
+                # numeric entry field is a readonly input until clicked. fill()+blur()
+                # leaves the prop unchanged, so click, select all, key the text, Tab.
+                page.locator(step[1]).first.click(timeout=timeout_ms)
+                page.keyboard.press("Control+a")
+                page.keyboard.press("Backspace")
+                page.keyboard.type(step[2])
+                page.keyboard.press("Tab")
                 mark = time.monotonic()
                 page.wait_for_timeout(settle)
             elif kind == "hover":
@@ -313,19 +347,16 @@ def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tupl
                 mark = time.monotonic()
                 page.wait_for_timeout(settle)
             elif kind == "time":
-                _, label, css, cls, text = step
-                loc = page.locator(css)
-                if cls:
-                    loc = loc.and_(page.locator(f".{cls}"))
-                if text:
-                    loc = loc.filter(has_text=text)
-                try:
-                    loc.first.wait_for(state="visible", timeout=timeout_ms)
-                except Exception:  # noqa: BLE001 - Playwright timeout
-                    want = f"{css}" + (f" .{cls}" if cls else "") + (f" {text!r}" if text else "")
-                    failures.append(f"time:{label}: {want} not matched within {timeout_ms} ms")
-                    continue
-                timings[label] = round((time.monotonic() - mark) * 1000)
+                miss = _wait_match(page, *step[2:], timeout_ms)
+                if miss:
+                    failures.append(f"time:{step[1]}: {miss}")
+                else:
+                    timings[step[1]] = round((time.monotonic() - mark) * 1000)
+            elif kind == "wait":
+                if len(step) == 2:
+                    page.wait_for_timeout(step[1])
+                elif miss := _wait_match(page, *step[1:], timeout_ms):
+                    failures.append(f"wait: {miss}")
             elif kind == "expect-text":
                 if not _wait_for_text(page, step[1], timeout_ms):
                     failures.append(f"expect-text: {step[1]!r} not found")

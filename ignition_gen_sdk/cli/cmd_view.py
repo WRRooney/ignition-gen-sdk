@@ -326,10 +326,13 @@ def validate_cmd(
         typer.Option(
             "--step",
             help="Interaction run in order after load (repeatable): 'click:<css>[:ctrl|shift]', "
-            "'type:<css>:<text>', 'hover:<css>', 'press:<key>[:<css>]' (Playwright key, e.g. Enter; "
+            "'type:<css>:<text>' (click, select all, key the text, Tab: commits text and numeric "
+            "fields like a user), 'hover:<css>', 'press:<key>[:<css>]' (Playwright key, e.g. Enter; "
             "focused element when no css), 'expect-text:<text>' (FAIL if absent), 'shot:<name>' "
             "(<name>.png beside --out), 'time:<label>:<css>[:.<class>|:<text>]' (ms from the previous "
-            "action until css is visible, optionally with that class or text; FAIL on timeout).",
+            "action until css is visible, optionally with that class or text; FAIL on timeout), "
+            "'wait:<css>[:.<class>|:<text>]' (until visible, same matching; FAIL on timeout), "
+            "'wait:<ms>' (fixed pause).",
         ),
     ] = None,
     login: Annotated[

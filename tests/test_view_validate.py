@@ -281,19 +281,53 @@ class TestSteps(unittest.TestCase):
         from ignition_gen_sdk.validation.runtime import _run_steps
         page = MagicMock()
         page.inner_text.return_value = "hello world"
-        page.locator.return_value.first.click.side_effect = [None, Exception("Timeout 15000ms\nmore")]
+        page.locator.return_value.first.click.side_effect = [None, None, Exception("Timeout 15000ms\nmore")]
         failures, shots, _ = _run_steps(page, [
             ("click", ".a", ["Control"]), ("type", "input", "42"), ("expect-text", "hello"),
             ("expect-text", "absent"), ("shot", "s1"), ("hover", ".h"), ("press", "Enter", ""),
             ("press", "Tab", "input"), ("click", ".b", []),
         ], "/tmp/out", 1000)
         page.locator.return_value.first.hover.assert_called_once_with(timeout=1000)
-        page.keyboard.press.assert_called_once_with("Enter")
+        page.keyboard.press.assert_called_with("Enter")
         page.locator.return_value.first.press.assert_called_once_with("Tab", timeout=1000)
         self.assertEqual(shots, ["/tmp/out/s1.png"])
         self.assertEqual(failures, ["expect-text: 'absent' not found", "click:.b: Timeout 15000ms"])
         page.locator.return_value.first.click.assert_any_call(modifiers=["Control"], timeout=1000)
-        page.locator.return_value.first.fill.assert_called_once_with("42", timeout=1000)
+
+    def test_type_keys_like_a_user_so_perspective_commits(self):
+        from unittest.mock import MagicMock, call
+
+        from ignition_gen_sdk.validation.runtime import _run_steps
+        page = MagicMock()
+        failures, _, _ = _run_steps(page, [("type", ".ne", "42")], "/tmp/out", 1000)
+        self.assertEqual(failures, [])
+        page.locator.return_value.first.click.assert_called_once_with(timeout=1000)
+        self.assertEqual(page.keyboard.mock_calls, [
+            call.press("Control+a"), call.press("Backspace"), call.type("42"), call.press("Tab")])
+
+    def test_parse_wait_step(self):
+        from ignition_gen_sdk.validation.runtime import parse_step
+        self.assertEqual(parse_step("wait:750"), ("wait", 750))
+        self.assertEqual(parse_step("wait:.panel"), ("wait", ".panel", "", ""))
+        self.assertEqual(parse_step("wait:li:first-child:.on"), ("wait", "li:first-child", "on", ""))
+        self.assertEqual(parse_step('wait:[data-x="a:b"]:Saved'), ("wait", '[data-x="a:b"]', "", "Saved"))
+        for bad in ("wait:", "wait:.a:."):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_step(bad)
+
+    def test_run_steps_wait(self):
+        from unittest.mock import MagicMock
+
+        from ignition_gen_sdk.validation.runtime import _run_steps
+        page = MagicMock()
+        loc = page.locator.return_value
+        loc.and_.return_value.first.wait_for.side_effect = Exception("Timeout")
+        failures, _, _ = _run_steps(page, [
+            ("wait", 250), ("wait", ".p", "", "Done"), ("wait", ".r", "on", ""),
+        ], "/tmp/out", 1000)
+        page.wait_for_timeout.assert_called_once_with(250)
+        loc.filter.return_value.first.wait_for.assert_called_once_with(state="visible", timeout=1000)
+        self.assertEqual(failures, ["wait: .r .on not matched within 1000 ms"])
 
     def test_parse_time_step(self):
         from ignition_gen_sdk.validation.runtime import parse_step
