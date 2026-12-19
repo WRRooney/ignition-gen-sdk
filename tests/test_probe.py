@@ -93,14 +93,40 @@ def test_run_script_error_exits_1(gw, tmp_path):
     _assert_clean(proj)
 
 
-def test_refuses_child_without_own_page_config(gw, tmp_path):
-    proj, _ = gw
-    (proj / "project.json").write_text('{"parent": "Base"}')
-    for f in (proj / PC).iterdir():
-        f.unlink()
-    res, v = _run(tmp_path)
-    assert res.exit_code == 1 and "Base" in res.output
-    v.assert_not_called()
+def test_child_inheriting_page_config_hosts_in_parent_renders_through_child(gw, tmp_path):
+    parent, _ = gw
+    child = parent.parent / "Kid"
+    (child / "com.inductiveautomation.perspective").mkdir(parents=True)
+    (child / "project.json").write_text('{"parent": "Demo"}')
+    seen = {}
+
+    def fake_validate(url, out, steps):
+        seen["url"] = url
+        seen["pages"] = json.loads((parent / PC / "config.json").read_text())["pages"]
+        return {"visible_text": _label({"ok": True, "result": 1, "log": []})}
+
+    f = tmp_path / "s.py"
+    f.write_text("return 1")
+    with patch("ignition_gen_sdk.validation.runtime.validate", side_effect=fake_validate):
+        res = CliRunner().invoke(app, ["probe", "run", "--script", str(f), "--project", "Kid",
+                                       "--out", str(tmp_path / "p.png")])
+    assert res.exit_code == 0, res.output
+    probe_url = [u for u in seen["pages"] if u != "/"][0]  # page mounted in the parent
+    assert seen["url"].endswith("/data/perspective/client/Kid" + probe_url)  # rendered through the child
+    assert not (child / PC).exists()  # the child never got a shadowing page-config
+    _assert_clean(parent)
+
+
+def test_page_host_walks_to_owner(tmp_path):
+    from ignition_gen_sdk.cli.cmd_probe import page_host
+    for name, parent in (("A", ""), ("B", "A"), ("C", "B"), ("Lone", "")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "project.json").write_text(json.dumps({"parent": parent}))
+    (tmp_path / "A" / PC).mkdir(parents=True)
+    (tmp_path / "A" / PC / "config.json").write_text(PC_JSON)
+    assert page_host(tmp_path, "C") == "A"
+    assert page_host(tmp_path, "A") == "A"
+    assert page_host(tmp_path, "Lone") == "Lone"
 
 
 def test_inheritable_project_renders_through_runnable_child(gw, tmp_path):

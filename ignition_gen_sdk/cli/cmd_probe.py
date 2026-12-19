@@ -98,20 +98,37 @@ def decode_output(visible_text: str) -> dict | None:
     return json.loads(base64.b64decode(m.group(1)).decode("utf-8")) if m else None
 
 
+_PC = "com.inductiveautomation.perspective/page-config/config.json"
+
+
+def _meta(p: Path) -> dict:
+    return json.loads((p / "project.json").read_text(encoding="utf-8")) if (p / "project.json").is_file() else {}
+
+
+def page_host(projects_root: Path, project: str) -> str:
+    """The project whose page-config serves ``project``'s routes: itself, or the
+    nearest ancestor owning one (an inheriting child project); the project
+    itself when no project in the chain owns one (pure apart from reads)."""
+    p, seen = project, set()
+    while p and p not in seen:
+        if (projects_root / p / _PC).is_file():
+            return p
+        seen.add(p)
+        p = _meta(projects_root / p).get("parent") or ""
+    return project
+
+
 def run_project(projects_root: Path, project: str) -> str:
     """The project whose client renders the probe: ``project`` itself, or for
     an INHERITABLE (not runnable) project, a runnable child that inherits its
     page-config (no own page-config). ValueError when there is none."""
-    def meta(p: Path) -> dict:
-        return json.loads((p / "project.json").read_text(encoding="utf-8"))
-
-    if not meta(projects_root / project).get("inheritable"):
+    if not _meta(projects_root / project).get("inheritable"):
         return project
     children = sorted(
         p.name for p in projects_root.iterdir()
         if (p / "project.json").is_file()
-        and meta(p).get("parent") == project and not meta(p).get("inheritable")
-        and not (p / "com.inductiveautomation.perspective/page-config/config.json").is_file()
+        and _meta(p).get("parent") == project and not _meta(p).get("inheritable")
+        and not (p / _PC).is_file()
     )
     if not children:
         raise ValueError(
@@ -164,20 +181,18 @@ def run_probe(settings: Settings, script: str, project: str | None = None,
     project = project or settings.ignition_default_project
     backend = ProjectDiskBackend(settings)
     try:
+        root = backend._project_page_config_dir(project, create=False).parents[2]
+        client_project = run_project(root, project)
+        # A child that inherits its page-config must not get one of its
+        # own: it would shadow every inherited route. Host the view + page in the
+        # ancestor that owns the page-config; the child's client still renders it.
+        project = page_host(root, project)
         pc_dir = backend._project_page_config_dir(project, create=False)
         page_config = backend.read_page_config(project)
-        client_project = run_project(pc_dir.parents[2], project)
     except ProjectNotFoundError as e:
         raise ProbeError(str(e)) from None
     # raw bytes, so the restore is byte-identical (no git churn in the gateway repo)
     saved = {n: (pc_dir / n).read_bytes() for n in ("config.json", "resource.json") if (pc_dir / n).is_file()}
-    if "config.json" not in saved:
-        parent = json.loads((pc_dir.parent.parent / "project.json").read_text(encoding="utf-8")).get("parent")
-        if parent:
-            # a child's own page-config shadows ALL inherited routes while it exists
-            raise ProbeError(
-                f"{project!r} inherits its page-config from {parent!r}; probing it would hide "
-                f"those routes for every session. Use --project {parent!r} (or a project that owns one).")
 
     token = uuid.uuid4().hex[:8]
     view_path, url = f"_ignProbe/p{token}", f"/_ign-probe-{token}"
@@ -226,8 +241,9 @@ def run_cmd(
     project: Annotated[
         str | None,
         typer.Option("--project", help="Project that hosts the throwaway view + page "
-                     "(default IGNITION_PROJECT). Must own its page-config if it has a parent. "
-                     "An inheritable project renders through a runnable child."),
+                     "(default IGNITION_PROJECT). A child that inherits its page-config "
+                     "hosts the probe in the ancestor that owns it and renders "
+                     "through the child. An inheritable project renders through a runnable child."),
     ] = None,
     out: Annotated[
         Path, typer.Option("--out", help="Screenshot output path.")
@@ -245,8 +261,10 @@ def run_cmd(
     write tags, databases and files. Use it to ask the gateway questions
     (e.g. `return [str(r['fullPath']) for r in system.tag.browse('[default]')]`).
 
-    Writes a throwaway view + page in --project, renders it headless (through
-    a runnable child when --project is inheritable), then
+    Writes a throwaway view + page in --project (or, when --project inherits
+    its page-config, in the ancestor that owns it), renders it headless
+    through --project's client (a runnable child when --project is
+    inheritable), then
     ALWAYS deletes the view, restores the page-config exactly, and scans.
     Return plain Python data; Java objects fall back to unicode(). Needs the
     'runtime' extra (Playwright).
