@@ -315,6 +315,19 @@ class TestSteps(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 parse_step(bad)
 
+    def test_parse_pseudo_class_selectors_stay_css(self):
+        from ignition_gen_sdk.validation.runtime import parse_step
+        self.assertEqual(parse_step("wait:li:first-child"), ("wait", "li:first-child", "", ""))
+        self.assertEqual(parse_step('wait:.x:has-text("A")'), ("wait", '.x:has-text("A")', "", ""))
+        self.assertEqual(parse_step('wait:.x:has-text("A"):.on'), ("wait", '.x:has-text("A")', "on", ""))
+        self.assertEqual(parse_step("wait:.a:hover .b:not(.c):Done"), ("wait", ".a:hover .b:not(.c)", "", "Done"))
+        self.assertEqual(parse_step("wait:.x:visible"), ("wait", ".x:visible", "", ""))
+        self.assertEqual(parse_step("wait:.x:Active"), ("wait", ".x", "", "Active"))  # capitalized = text
+        self.assertEqual(parse_step("wait:.x:hovering"), ("wait", ".x", "", "hovering"))
+        self.assertEqual(parse_step("time:t:li:nth-child(2)"), ("time", "t", "li:nth-child(2)", "", ""))
+        self.assertEqual(parse_step('time:t:.x:has-text("A"):Saved'), ("time", "t", '.x:has-text("A")', "", "Saved"))
+        self.assertEqual(parse_step("type:li:first-child input:12:30"), ("type", "li:first-child input", "12:30"))
+
     def test_run_steps_wait(self):
         from unittest.mock import MagicMock
 

@@ -332,7 +332,9 @@ def validate_cmd(
             "(<name>.png beside --out), 'time:<label>:<css>[:.<class>|:<text>]' (ms from the previous "
             "action until css is visible, optionally with that class or text; FAIL on timeout), "
             "'wait:<css>[:.<class>|:<text>]' (until visible, same matching; FAIL on timeout), "
-            "'wait:<ms>' (fixed pause).",
+            "'wait:<ms>' (fixed pause). The qualifier starts at the last ':' not followed by a "
+            "lowercase pseudo-class (first-child, hover, not(, has-text(, visible, ...), so "
+            "'li:first-child' and '.x:has-text(\"A\")' stay css.",
         ),
     ] = None,
     login: Annotated[

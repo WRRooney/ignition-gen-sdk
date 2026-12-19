@@ -18,6 +18,8 @@ with the install hint, never an opaque ImportError.
 """
 from __future__ import annotations
 
+import re
+
 DEFAULT_BASE = "http://localhost:8088"
 
 
@@ -190,6 +192,17 @@ _MODIFIERS = {"ctrl": "Control", "shift": "Shift"}
 _SHOT_NAME_RE = r"[A-Za-z0-9._-]{1,64}"
 
 
+# A ':' followed by one of these (lowercase, then end / '(' / another css token)
+# continues the selector, so it never starts a qualifier or text.
+_PSEUDO_RE = re.compile(
+    r"(?:active|any-link|checked|default|defined|disabled|empty|enabled|first-child|first-of-type"
+    r"|focus|focus-visible|focus-within|hover|in-range|indeterminate|invalid|last-child|last-of-type"
+    r"|link|only-child|only-of-type|optional|out-of-range|placeholder-shown|read-only|read-write"
+    r"|required|root|scope|target|valid|visited|visible|has|is|not|where|lang|dir|nth-child"
+    r"|nth-last-child|nth-of-type|nth-last-of-type|has-text|text|text-is|text-matches"
+    r"|left-of|right-of|above|below|near)(?=$|[(:.\[#\s>+~,])")
+
+
 def _top_colons(rest: str) -> list[int]:
     """Indexes of every ':' outside brackets, parens and quotes (pure)."""
     out, depth, quote = [], 0, ""
@@ -210,7 +223,7 @@ def _top_colons(rest: str) -> list[int]:
 def _split_css(rest: str) -> tuple[str, str]:
     """Split ``<css>:<text>`` at the first top-level ':', so attribute
     selectors may hold colons (pure)."""
-    colons = _top_colons(rest)
+    colons = [i for i in _top_colons(rest) if not _PSEUDO_RE.match(rest, i + 1)]
     if not colons:
         raise ValueError(f"step needs '<css>:<text>', got {rest!r}")
     return rest[:colons[0]], rest[colons[0] + 1:]
@@ -226,8 +239,9 @@ def parse_step(spec: str) -> tuple:
     ``hover:<css>``              -> ("hover", css)
     ``press:<key>[:<css>]``      -> ("press", key, css or "")  key per Playwright, e.g. Enter, Control+a
     ``time:<label>:<css>[:<q>]`` -> ("time", label, css, cls, text)  q = ``.<class>`` or text;
-                                    the LAST top-level ':' starts q, so a css ending in a
-                                    pseudo-class (li:first-child) needs a q
+                                    the LAST top-level ':' not followed by a lowercase
+                                    pseudo-class name (_PSEUDO_RE) starts q, so
+                                    li:first-child and .x:has-text("A") stay css
     ``wait:<css>[:<q>]``         -> ("wait", css, cls, text)  until visible (q as for time);
                                     timeout is a failure
     ``wait:<ms>``                -> ("wait", ms)  fixed pause
@@ -279,8 +293,8 @@ def parse_step(spec: str) -> tuple:
 
 def _match_spec(spec: str, rest: str, head: str) -> tuple[str, str, str]:
     """``<css>[:.<class>|:<text>]`` -> (css, cls, text); the LAST top-level ':'
-    starts the qualifier (pure). Raises ValueError."""
-    colons = _top_colons(rest)
+    not followed by a pseudo-class (_PSEUDO_RE) starts the qualifier (pure). Raises ValueError."""
+    colons = [i for i in _top_colons(rest) if not _PSEUDO_RE.match(rest, i + 1)]
     css, q = (rest[:colons[-1]], rest[colons[-1] + 1:]) if colons else (rest, "")
     if not css or (q.startswith(".") and len(q) == 1):
         raise ValueError(f"bad --step {spec!r}: expected '{head}<css>[:.<class>|:<text>]'")
