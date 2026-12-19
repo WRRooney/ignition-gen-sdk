@@ -256,6 +256,13 @@ class TestSteps(unittest.TestCase):
         self.assertEqual(parse_step("click:.row"), ("click", ".row", []))
         self.assertEqual(parse_step("click:li:nth-child(2):ctrl"), ("click", "li:nth-child(2)", ["Control"]))
         self.assertEqual(parse_step("click:.row:shift"), ("click", ".row", ["Shift"]))
+        self.assertEqual(parse_step("click:.row@4,14"), ("click", ".row", [], (4.0, 14.0)))
+        self.assertEqual(parse_step("click:.row@5%,50%:ctrl"), ("click", ".row", ["Control"], ("5%", "50%")))
+        self.assertEqual(parse_step("click:.row:shift@2.5,3"), ("click", ".row", ["Shift"], (2.5, 3.0)))
+        self.assertEqual(parse_step('click:li:nth-child(2)@0,0'), ("click", "li:nth-child(2)", [], (0.0, 0.0)))
+        self.assertEqual(parse_step('click:[data-p="a[1].0"]@60,26:ctrl'),
+                         ("click", '[data-p="a[1].0"]', ["Control"], (60.0, 26.0)))
+        self.assertEqual(parse_step('click:[title="a@1,2"]'), ("click", '[title="a@1,2"]', []))
         self.assertEqual(parse_step('type:[data-x="a:b"] input:12:30'), ("type", '[data-x="a:b"] input', "12:30"))
         self.assertEqual(parse_step("expect-text:Motor: running"), ("expect-text", "Motor: running"))
         self.assertEqual(parse_step("shot:after-click"), ("shot", "after-click"))
@@ -265,7 +272,7 @@ class TestSteps(unittest.TestCase):
 
     def test_parse_step_rejects(self):
         from ignition_gen_sdk.validation.runtime import parse_step
-        for bad in ("click", "click:", "hover:", "press:", "press::.x", "drag:.x", "type:.x", "shot:../evil", "click::ctrl"):
+        for bad in ("click", "click:", "hover:", "press:", "press::.x", "drag:.x", "type:.x", "shot:../evil", "click::ctrl", "click:@4,4", "click:@4,4:ctrl"):
             with self.assertRaises(ValueError, msg=bad):
                 parse_step(bad)
 
@@ -293,6 +300,22 @@ class TestSteps(unittest.TestCase):
         self.assertEqual(shots, ["/tmp/out/s1.png"])
         self.assertEqual(failures, ["expect-text: 'absent' not found", "click:.b: Timeout 15000ms"])
         page.locator.return_value.first.click.assert_any_call(modifiers=["Control"], timeout=1000)
+
+    def test_click_offset_px_and_percent(self):
+        from unittest.mock import MagicMock
+
+        from ignition_gen_sdk.validation.runtime import _run_steps
+        page = MagicMock()
+        loc = page.locator.return_value.first
+        loc.bounding_box.return_value = {"x": 10, "y": 20, "width": 200, "height": 28}
+        failures, _, _ = _run_steps(page, [
+            ("click", ".r", [], (4.0, 14.0)), ("click", ".r", ["Shift"], ("5%", "50%")),
+            ("click", ".r", [], ("100%", 2.0))], "/tmp/out", 1000)
+        self.assertEqual(failures, [])
+        self.assertEqual(loc.click.call_args_list[0].kwargs, {"modifiers": [], "timeout": 1000, "position": {"x": 4.0, "y": 14.0}})
+        self.assertEqual(loc.click.call_args_list[1].kwargs["position"], {"x": 10.0, "y": 14.0})
+        self.assertEqual(loc.click.call_args_list[1].kwargs["modifiers"], ["Shift"])
+        self.assertEqual(loc.click.call_args_list[2].kwargs["position"], {"x": 200.0, "y": 2.0})
 
     def test_type_keys_like_a_user_so_perspective_commits(self):
         from unittest.mock import MagicMock, call

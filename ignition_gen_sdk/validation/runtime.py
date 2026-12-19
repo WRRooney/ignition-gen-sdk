@@ -190,6 +190,8 @@ def warnings(result: dict) -> list[str]:
 
 _MODIFIERS = {"ctrl": "Control", "shift": "Shift"}
 _SHOT_NAME_RE = r"[A-Za-z0-9._-]{1,64}"
+# '@<x>,<y>' at the end of a click selector: px (or %) from the element's top-left.
+_OFFSET_RE = re.compile(r"@(\d+(?:\.\d+)?%?),(\d+(?:\.\d+)?%?)$")
 
 
 # A ':' followed by one of these (lowercase, then end / '(' / another css token)
@@ -233,6 +235,9 @@ def parse_step(spec: str) -> tuple:
     """Parse one ``--step`` spec into a tuple (pure). Raises ValueError.
 
     ``click:<css>[:ctrl|shift]`` -> ("click", css, modifiers)
+    ``click:<css>@<x>,<y>[:ctrl|shift]`` -> ("click", css, modifiers, (x, y))  click that
+                                    point of the first match: px from its top-left, or
+                                    '5%' of its width/height (str); ':ctrl@x,y' also works
     ``type:<css>:<text>``        -> ("type", css, text)  click, select all, key text, Tab
     ``expect-text:<text>``       -> ("expect-text", text)
     ``shot:<name>``              -> ("shot", name)
@@ -252,14 +257,16 @@ def parse_step(spec: str) -> tuple:
     if not sep or not rest:
         raise ValueError(f"bad --step {spec!r}: expected '<kind>:<arg>'")
     if kind == "click":
-        css, mods = rest, []
-        for name, key in _MODIFIERS.items():
-            if css.endswith(":" + name):
-                css, mods = css[: -len(name) - 1], [key]
-                break
+        css, mods, pos = rest, [], None
+        for _ in range(2):  # '@x,y:ctrl' or ':ctrl@x,y'
+            if pos is None and (m := _OFFSET_RE.search(css)):
+                css, pos = css[: m.start()], tuple(v if v.endswith("%") else float(v) for v in m.groups())
+            for name, key in _MODIFIERS.items():
+                if not mods and css.endswith(":" + name):
+                    css, mods = css[: -len(name) - 1], [key]
         if not css:
             raise ValueError(f"bad --step {spec!r}: empty selector")
-        return ("click", css, mods)
+        return ("click", css, mods) if pos is None else ("click", css, mods, pos)
     if kind == "type":
         css, text = _split_css(rest)
         if not css:
@@ -301,6 +308,16 @@ def _match_spec(spec: str, rest: str, head: str) -> tuple[str, str, str]:
     return css, q[1:] if q.startswith(".") else "", "" if q.startswith(".") else q
 
 
+def _click_position(loc, pos: tuple, timeout_ms: int) -> dict:
+    """Playwright position for a parsed offset; '%' values scale by the box."""
+    if any(isinstance(v, str) for v in pos):
+        loc.wait_for(state="visible", timeout=timeout_ms)
+        box = loc.bounding_box() or {"width": 0, "height": 0}
+    xy = [float(v[:-1]) / 100 * box[d] if isinstance(v, str) else v
+          for v, d in zip(pos, ("width", "height"))]
+    return {"x": xy[0], "y": xy[1]}
+
+
 def _wait_match(page, css: str, cls: str, text: str, timeout_ms: int) -> str:
     """Wait until css (and the class / text) is visible; '' or what failed."""
     loc = page.locator(css)
@@ -335,7 +352,9 @@ def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tupl
         settle = 0 if i + 1 < len(steps) and steps[i + 1][0] == "time" else 500
         try:
             if kind == "click":
-                page.locator(step[1]).first.click(modifiers=step[2], timeout=timeout_ms)
+                loc = page.locator(step[1]).first
+                kw = {"position": _click_position(loc, step[3], timeout_ms)} if len(step) > 3 else {}
+                loc.click(modifiers=step[2], timeout=timeout_ms, **kw)
                 mark = time.monotonic()
                 page.wait_for_timeout(settle)  # Perspective round-trip
             elif kind == "type":

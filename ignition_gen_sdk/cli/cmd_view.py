@@ -325,7 +325,9 @@ def validate_cmd(
         list[str] | None,
         typer.Option(
             "--step",
-            help="Interaction run in order after load (repeatable): 'click:<css>[:ctrl|shift]', "
+            help="Interaction run in order after load (repeatable): 'click:<css>[@<x>,<y>][:ctrl|shift]' "
+            "(optional point inside the first match: px from its top-left or percent, e.g. '@4,14' "
+            "or '@5%,50%'), "
             "'type:<css>:<text>' (click, select all, key the text, Tab: commits text and numeric "
             "fields like a user), 'hover:<css>', 'press:<key>[:<css>]' (Playwright key, e.g. Enter; "
             "focused element when no css), 'expect-text:<text>' (FAIL if absent), 'shot:<name>' "
