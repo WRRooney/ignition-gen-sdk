@@ -200,6 +200,20 @@ class TestDryRun(unittest.TestCase):
         self.assertIn('"path": "/data/api/v1/gateway-info"', out)
         client_inst.request.assert_not_called()
 
+    def test_tags_export_defaults_type_json(self) -> None:
+        from ignition_gen_sdk.cli import app
+        from ignition_gen_sdk.cli.cmd_api import default_query
+
+        e = "/data/api/v1/tags/export"
+        self.assertEqual(default_query(e), e + "?type=json")
+        self.assertEqual(default_query(e + "?provider=SCADA"), e + "?provider=SCADA&type=json")
+        self.assertEqual(default_query(e + "?type=xml"), e + "?type=xml")
+        self.assertEqual(default_query("/data/api/v1/gateway-info"), "/data/api/v1/gateway-info")
+        with patch("ignition_gen_sdk.cli.cmd_api.IgnitionAPIClient"):
+            result = _runner().invoke(app, ["api", "--dry-run", "GET", e + "?provider=SCADA&path=_types_"])
+        self.assertEqual(result.exit_code, 0, msg=result.output)
+        self.assertIn("provider=SCADA&path=_types_&type=json", result.stdout)
+
 
 # ---------------------------------------------------------------------------
 # Body-flag mutual exclusion
