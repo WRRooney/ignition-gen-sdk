@@ -333,6 +333,17 @@ class TestDeleteLive(unittest.TestCase):
         self.assertEqual(res.exit_code, 0, res.output)
         self.assertIn("Deleted: [SCADA]_types_/Scratch", res.output)
 
+    def test_type_path_takes_types_prefix_too(self):
+        from ignition_gen_sdk.cli.cmd_tag import types_relative
+        self.assertEqual(types_relative("_types_/A/B"), "A/B")
+        self.assertEqual(types_relative("/A/_types_/"), "A/_types_")
+        from ignition_gen_sdk.cli import app
+        for path in ("Scratch", "_types_/Scratch"):
+            res = _runner().invoke(app, ["tag", "delete", "--provider", "SCADA", "--path", path,
+                                         "--kind", "type", "--dry-run"])
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertIn("tag-type-definition/SCADA/Scratch/", res.output)
+
     def test_bad_quality_exits_1(self):
         res, _ = self._invoke("--provider", "p", "--path", "A", "--name", "x*",
                               result={"paths": ["[p]A/x1"], "good": [False], "quality": ["Bad_NotFound"]})

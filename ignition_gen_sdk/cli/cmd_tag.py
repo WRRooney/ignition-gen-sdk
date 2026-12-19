@@ -1223,7 +1223,8 @@ def delete_cmd(
         str,
         typer.Option(
             "--path",
-            help="Tag path under the provider (slash-separated, e.g. 'Tanks/T01').",
+            help="Tag path under the provider (slash-separated, e.g. 'Tanks/T01'). With "
+                 "--kind type, relative to _types_; a leading '_types_/' is accepted too.",
         ),
     ],
     kind: Annotated[
@@ -1298,6 +1299,8 @@ def delete_cmd(
     if backend not in ("disk", "api"):
         render_error(ValueError(f"--backend must be 'disk' or 'api' (got {backend!r})."), no_color=False)
         raise typer.Exit(code=1)
+    if kind == "type":
+        path = types_relative(path)
     if backend == "api":
         _delete_live(provider, path, kind, name or [], dry_run, project)
         return
@@ -1367,6 +1370,13 @@ def delete_cmd(
             f"until the next scan tick. Reason: {e}",
             err=True,
         )
+
+
+def types_relative(path: str) -> str:
+    """A ``--kind type`` path relative to ``_types_`` (pure): ``_types_/A/B`` and
+    ``A/B`` both give ``A/B``, so delete takes the form ``tag import --path`` does."""
+    segs = [p for p in path.split("/") if p]
+    return "/".join(segs[1:] if segs[:1] == ["_types_"] else segs)
 
 
 def live_tag_root(provider: str, path: str, kind: str) -> str:
@@ -1504,7 +1514,8 @@ def cleanup_marker_cmd(
         render_error(AuthMissingError("check that IGNITION_API_TOKEN is set"), no_color=False)
         raise typer.Exit(code=1) from None
     try:
-        marker = DiskBackend(settings).delete_empty_marker(provider, path, kind=kind, dry_run=dry_run)
+        marker = DiskBackend(settings).delete_empty_marker(
+            provider, types_relative(path) if kind == "type" else path, kind=kind, dry_run=dry_run)
     except (TagNotFoundError, ValueError) as e:
         render_error(e, no_color=False)
         raise typer.Exit(code=1) from None
