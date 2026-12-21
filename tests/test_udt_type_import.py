@@ -68,3 +68,28 @@ def test_find_duplicates_walks_export():
     ]}
     assert uti.find_duplicates(export) == ["Kit/Sub/Popup_duplicate_1"]
     assert uti.find_duplicates({"name": "Kit", "tags": []}) == []
+
+
+def test_nested_bare_overrides_are_rekinded():
+    """Overrides inside a folder, and inside an inherited UdtInstance, are re-kinded too
+    (the Analog/Alarm/High/Reset shape the gateway writes to disk as AtomicTag)."""
+    alarm = {"name": "Analog", "tagType": "UdtType",
+        "tags": [nav("Reset"), {"name": "Active", "tagType": "AtomicTag", "valueSource": "opc"}]}
+    base = {"name": "Base", "tagType": "UdtType", "tags": [
+        {"name": "Alarm", "tagType": "Folder", "tags": [
+            {"name": "High", "tagType": "UdtInstance", "typeId": "Alarm/Analog"},
+            {"name": "Note", "tagType": "AtomicTag", "valueSource": "memory"}]}]}
+    sub = {"name": "Sub", "tagType": "UdtType", "typeId": "Kit/Base", "tags": [
+        {"name": "Alarm", "tagType": "Folder", "tags": [
+            {"name": "High", "tagType": "AtomicTag", "enabled": True, "tags": [
+                {"name": "Reset", "tagType": "AtomicTag", "enabled": False},
+                {"name": "Active", "tagType": "AtomicTag", "value": 1}]},
+            {"name": "Note", "tagType": "AtomicTag", "value": "x"}]}]}
+    out = uti.plan([base, sub], "Kit", {"Alarm/Analog": alarm}.get)[1]
+    folder = out["tags"][0]
+    assert folder["tagType"] == "Folder"
+    high, note = folder["tags"]
+    assert high["tagType"] == "UdtInstance"
+    assert [m["tagType"] for m in high["tags"]] == ["UdtInstance", "AtomicTag"]
+    assert note["tagType"] == "AtomicTag"
+    assert sub["tags"][0]["tags"][0]["tagType"] == "AtomicTag"  # input not mutated

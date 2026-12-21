@@ -15,7 +15,8 @@ Gateway behavior this module plans around (verified 2026-12-15):
 * In an import body, an override of an inherited UdtInstance member must say
   ``"tagType": "UdtInstance"``. ``AtomicTag`` is dropped silently, although the
   gateway itself writes the override to disk as ``AtomicTag`` (the shape
-  ``udts.json`` and the models use), so overrides are rewritten on the way out.
+  ``udts.json`` and the models use), so overrides are rewritten on the way out,
+  including ones nested in folders and inside inherited UdtInstance members.
 """
 from __future__ import annotations
 
@@ -62,9 +63,10 @@ def _members(t: dict | None) -> dict[str, dict]:
 
 
 def inherited_members(
-    type_id: str | None, lookup: Callable[[str], dict | None]
+    type_id: str | None, lookup: Callable[[str], dict | None], path: tuple[str, ...] = ()
 ) -> dict[str, dict]:
-    """Every member a type inherits: its ancestors' members, nearest ancestor winning."""
+    """Every member a type inherits (inside folder ``path``): its ancestors' members,
+    nearest ancestor winning."""
     chain: list[dict] = []
     seen: set[str] = set()
     while type_id and type_id not in seen:
@@ -76,6 +78,8 @@ def inherited_members(
         type_id = parent.get("typeId")
     out: dict[str, dict] = {}
     for t in reversed(chain):
+        for folder in path:
+            t = _members(t).get(folder)
         for name, m in _members(t).items():
             if name in out and _is_bare_override(m):
                 continue  # an override does not change the member's kind
@@ -86,12 +90,26 @@ def inherited_members(
 def to_import_shape(t: dict, lookup: Callable[[str], dict | None]) -> dict:
     """``t`` with bare overrides of inherited UdtInstance members re-kinded for import."""
     t = copy.deepcopy(t)
-    inherited = inherited_members(t.get("typeId"), lookup)
-    for m in t.get("tags") or []:
-        base = inherited.get(m.get("name"))
-        if base is not None and base.get("tagType") == "UdtInstance" and _is_bare_override(m):
-            m["tagType"] = "UdtInstance"
+    _rekind(t.get("tags") or [], t.get("typeId"), (), lookup)
     return t
+
+
+def _rekind(
+    members: list, type_id: str | None, path: tuple[str, ...], lookup: Callable[[str], dict | None]
+) -> None:
+    """Re-kind bare overrides in ``members``, recursing into folders and UdtInstances."""
+    inherited = inherited_members(type_id, lookup, path)
+    for m in members:
+        base = inherited.get(m.get("name")) or {}
+        if base.get("tagType") == "UdtInstance" and _is_bare_override(m):
+            m["tagType"] = "UdtInstance"
+        if not m.get("tags"):
+            continue
+        instance_of = m.get("typeId") or base.get("typeId")
+        if m["tagType"] == "UdtInstance" and instance_of:
+            _rekind(m["tags"], instance_of, (), lookup)
+        elif m["tagType"] == "Folder":
+            _rekind(m["tags"], type_id, path + (m["name"],), lookup)
 
 
 def plan(types: list[dict], folder: str, lookup: Callable[[str], dict | None]) -> list[dict]:
