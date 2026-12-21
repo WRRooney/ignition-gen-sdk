@@ -13,6 +13,8 @@ Environment contract::
     IGNITION_TAG_PROVIDER                               (optional, default "default")
     IGNITION_OPC_SERVER                                 (optional, default "Ignition OPC UA Server")
     IGNITION_STATE_DIR  SDK state dir                   (optional, default ./.ign)
+    IGNITION_VALIDATE_USER      Perspective login for ``ign view validate --login``
+    IGNITION_VALIDATE_PASSWORD  (optional; read only by --login, never printed)
 
 State dir layout (gitignore it)::
 
@@ -25,7 +27,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_STATE_DIR = Path(".ign")
@@ -66,6 +68,16 @@ class Settings(BaseSettings):
     ignition_state_dir: Path = Field(
         default=DEFAULT_STATE_DIR,
         validation_alias=AliasChoices("IGNITION_STATE_DIR", "ignition_state_dir"),
+    )
+    # `ign view validate --login`: a Perspective user signed in through the IdP
+    # form. Never put in argv, printed, or logged (SecretStr masks the password).
+    ignition_validate_user: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("IGNITION_VALIDATE_USER", "ignition_validate_user"),
+    )
+    ignition_validate_password: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("IGNITION_VALIDATE_PASSWORD", "ignition_validate_password"),
     )
     # Explicit overrides for the state-dir children. Unset = derived from state dir.
     openapi_spec_path: Path | None = Field(

@@ -18,6 +18,8 @@ with the install hint, never an opaque ImportError.
 """
 from __future__ import annotations
 
+import re
+
 DEFAULT_BASE = "http://localhost:8088"
 
 
@@ -148,6 +150,7 @@ def verdict(result: dict) -> tuple[bool, list[str]]:
         comps = result.get("crashed_components") or []
         detail = f" ({', '.join(c for c in comps if c)})" if any(comps) else ""
         reasons.append(f"{crashes} component crash(es){detail}")
+    reasons.extend(f"step failed: {f}" for f in result.get("step_failures") or [])
     return (len(reasons) == 0, reasons)
 
 
@@ -185,6 +188,269 @@ def warnings(result: dict) -> list[str]:
     return out
 
 
+_MODIFIERS = {"ctrl": "Control", "shift": "Shift"}
+_SHOT_NAME_RE = r"[A-Za-z0-9._-]{1,64}"
+# '@<x>,<y>' at the end of a click selector: px (or %) from the element's top-left.
+_OFFSET_RE = re.compile(r"@(\d+(?:\.\d+)?%?),(\d+(?:\.\d+)?%?)$")
+
+
+# A ':' followed by one of these (lowercase, then end / '(' / another css token)
+# continues the selector, so it never starts a qualifier or text.
+_PSEUDO_RE = re.compile(
+    r"(?:active|any-link|checked|default|defined|disabled|empty|enabled|first-child|first-of-type"
+    r"|focus|focus-visible|focus-within|hover|in-range|indeterminate|invalid|last-child|last-of-type"
+    r"|link|only-child|only-of-type|optional|out-of-range|placeholder-shown|read-only|read-write"
+    r"|required|root|scope|target|valid|visited|visible|has|is|not|where|lang|dir|nth-child"
+    r"|nth-last-child|nth-of-type|nth-last-of-type|has-text|text|text-is|text-matches"
+    r"|left-of|right-of|above|below|near)(?=$|[(:.\[#\s>+~,])")
+
+
+def _top_colons(rest: str) -> list[int]:
+    """Indexes of every ':' outside brackets, parens and quotes (pure)."""
+    out, depth, quote = [], 0, ""
+    for i, ch in enumerate(rest):
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            out.append(i)
+    return out
+
+
+def _split_css(rest: str) -> tuple[str, str]:
+    """Split ``<css>:<text>`` at the first top-level ':', so attribute
+    selectors may hold colons (pure)."""
+    colons = [i for i in _top_colons(rest) if not _PSEUDO_RE.match(rest, i + 1)]
+    if not colons:
+        raise ValueError(f"step needs '<css>:<text>', got {rest!r}")
+    return rest[:colons[0]], rest[colons[0] + 1:]
+
+
+def parse_step(spec: str) -> tuple:
+    """Parse one ``--step`` spec into a tuple (pure). Raises ValueError.
+
+    ``click:<css>[:ctrl|shift]`` -> ("click", css, modifiers)
+    ``click:<css>@<x>,<y>[:ctrl|shift]`` -> ("click", css, modifiers, (x, y))  click that
+                                    point of the first match: px from its top-left, or
+                                    '5%' of its width/height (str); ':ctrl@x,y' also works
+    ``type:<css>:<text>``        -> ("type", css, text)  click, select all, key text, Tab
+    ``expect-text:<text>``       -> ("expect-text", text)
+    ``shot:<name>``              -> ("shot", name)
+    ``hover:<css>``              -> ("hover", css)
+    ``press:<key>[:<css>]``      -> ("press", key, css or "")  key per Playwright, e.g. Enter, Control+a
+    ``time:<label>:<css>[:<q>]`` -> ("time", label, css, cls, text)  q = ``.<class>`` or text;
+                                    the LAST top-level ':' not followed by a lowercase
+                                    pseudo-class name (_PSEUDO_RE) starts q, so
+                                    li:first-child and .x:has-text("A") stay css
+    ``wait:<css>[:<q>]``         -> ("wait", css, cls, text)  until visible (q as for time);
+                                    timeout is a failure
+    ``wait:<ms>``                -> ("wait", ms)  fixed pause
+    """
+    import re
+
+    kind, sep, rest = spec.partition(":")
+    if not sep or not rest:
+        raise ValueError(f"bad --step {spec!r}: expected '<kind>:<arg>'")
+    if kind == "click":
+        css, mods, pos = rest, [], None
+        for _ in range(2):  # '@x,y:ctrl' or ':ctrl@x,y'
+            if pos is None and (m := _OFFSET_RE.search(css)):
+                css, pos = css[: m.start()], tuple(v if v.endswith("%") else float(v) for v in m.groups())
+            for name, key in _MODIFIERS.items():
+                if not mods and css.endswith(":" + name):
+                    css, mods = css[: -len(name) - 1], [key]
+        if not css:
+            raise ValueError(f"bad --step {spec!r}: empty selector")
+        return ("click", css, mods) if pos is None else ("click", css, mods, pos)
+    if kind == "type":
+        css, text = _split_css(rest)
+        if not css:
+            raise ValueError(f"bad --step {spec!r}: empty selector")
+        return ("type", css, text)
+    if kind == "expect-text":
+        return ("expect-text", rest)
+    if kind == "shot":
+        if not re.fullmatch(_SHOT_NAME_RE, rest):
+            raise ValueError(f"bad --step {spec!r}: shot name must be 1-64 of A-Z a-z 0-9 . _ -")
+        return ("shot", rest)
+    if kind == "hover":
+        return ("hover", rest)
+    if kind == "press":
+        key, _, css = rest.partition(":")
+        if not key:
+            raise ValueError(f"bad --step {spec!r}: empty key")
+        return ("press", key, css)
+    if kind == "time":
+        label, _, rest = rest.partition(":")
+        if not re.fullmatch(_SHOT_NAME_RE, label):
+            raise ValueError(f"bad --step {spec!r}: time label must be 1-64 of A-Z a-z 0-9 . _ -")
+        return ("time", label, *_match_spec(spec, rest, "time:<label>:"))
+    if kind == "wait":
+        if rest.isdigit():
+            return ("wait", int(rest))
+        return ("wait", *_match_spec(spec, rest, "wait:"))
+    raise ValueError(
+        f"bad --step {spec!r}: kind must be click, type, hover, press, expect-text, shot, time or wait")
+
+
+def _match_spec(spec: str, rest: str, head: str) -> tuple[str, str, str]:
+    """``<css>[:.<class>|:<text>]`` -> (css, cls, text); the LAST top-level ':'
+    not followed by a pseudo-class (_PSEUDO_RE) starts the qualifier (pure). Raises ValueError."""
+    colons = [i for i in _top_colons(rest) if not _PSEUDO_RE.match(rest, i + 1)]
+    css, q = (rest[:colons[-1]], rest[colons[-1] + 1:]) if colons else (rest, "")
+    if not css or (q.startswith(".") and len(q) == 1):
+        raise ValueError(f"bad --step {spec!r}: expected '{head}<css>[:.<class>|:<text>]'")
+    return css, q[1:] if q.startswith(".") else "", "" if q.startswith(".") else q
+
+
+def _click_position(loc, pos: tuple, timeout_ms: int) -> dict:
+    """Playwright position for a parsed offset; '%' values scale by the box."""
+    if any(isinstance(v, str) for v in pos):
+        loc.wait_for(state="visible", timeout=timeout_ms)
+        box = loc.bounding_box() or {"width": 0, "height": 0}
+    xy = [float(v[:-1]) / 100 * box[d] if isinstance(v, str) else v
+          for v, d in zip(pos, ("width", "height"))]
+    return {"x": xy[0], "y": xy[1]}
+
+
+def _wait_match(page, css: str, cls: str, text: str, timeout_ms: int) -> str:
+    """Wait until css (and the class / text) is visible; '' or what failed."""
+    loc = page.locator(css)
+    if cls:
+        loc = loc.and_(page.locator(f".{cls}"))
+    if text:
+        loc = loc.filter(has_text=text)
+    try:
+        loc.first.wait_for(state="visible", timeout=timeout_ms)
+        return ""
+    except Exception:  # noqa: BLE001 - Playwright timeout
+        want = f"{css}" + (f" .{cls}" if cls else "") + (f" {text!r}" if text else "")
+        return f"{want} not matched within {timeout_ms} ms"
+
+
+def _run_steps(page, steps: list[tuple], shot_dir: str, timeout_ms: int) -> tuple[list[str], list[str], dict]:
+    """Run parsed steps in order. Returns (failures, screenshots, timings).
+    A failed step is recorded and the rest still run, so one bad selector
+    does not hide the others. A ``time`` step measures from the end of the
+    previous action (click/type/hover/press; else the start of the steps)
+    until its locator is visible; timings maps label -> ms."""
+    import os
+    import time
+
+    failures: list[str] = []
+    shots: list[str] = []
+    timings: dict[str, int] = {}
+    mark = time.monotonic()
+    for i, step in enumerate(steps):
+        kind = step[0]
+        # The 500 ms settle after an action would pad a timing; skip it when one follows.
+        settle = 0 if i + 1 < len(steps) and steps[i + 1][0] == "time" else 500
+        try:
+            if kind == "click":
+                loc = page.locator(step[1]).first
+                kw = {"position": _click_position(loc, step[3], timeout_ms)} if len(step) > 3 else {}
+                loc.click(modifiers=step[2], timeout=timeout_ms, **kw)
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)  # Perspective round-trip
+            elif kind == "type":
+                # Do what a user does: Perspective fields commit on a real blur, and a
+                # numeric entry field is a readonly input until clicked. fill()+blur()
+                # leaves the prop unchanged, so click, select all, key the text, Tab.
+                page.locator(step[1]).first.click(timeout=timeout_ms)
+                page.keyboard.press("Control+a")
+                page.keyboard.press("Backspace")
+                page.keyboard.type(step[2])
+                page.keyboard.press("Tab")
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)
+            elif kind == "hover":
+                page.locator(step[1]).first.hover(timeout=timeout_ms)
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)
+            elif kind == "press":
+                if step[2]:
+                    page.locator(step[2]).first.press(step[1], timeout=timeout_ms)
+                else:
+                    page.keyboard.press(step[1])  # whatever has focus
+                mark = time.monotonic()
+                page.wait_for_timeout(settle)
+            elif kind == "time":
+                miss = _wait_match(page, *step[2:], timeout_ms)
+                if miss:
+                    failures.append(f"time:{step[1]}: {miss}")
+                else:
+                    timings[step[1]] = round((time.monotonic() - mark) * 1000)
+            elif kind == "wait":
+                if len(step) == 2:
+                    page.wait_for_timeout(step[1])
+                elif miss := _wait_match(page, *step[1:], timeout_ms):
+                    failures.append(f"wait: {miss}")
+            elif kind == "expect-text":
+                if not _wait_for_text(page, step[1], timeout_ms):
+                    failures.append(f"expect-text: {step[1]!r} not found")
+            elif kind == "shot":
+                path = os.path.join(shot_dir, f"{step[1]}.png")
+                page.screenshot(path=path, full_page=True)
+                shots.append(path)
+        except Exception as e:  # noqa: BLE001 - a Playwright timeout/selector error is a step failure
+            failures.append(f"{kind}:{step[1]}: {str(e).splitlines()[0] if str(e) else type(e).__name__}")
+    return failures, shots, timings
+
+
+def _wait_for_text(page, text: str, timeout_ms: int) -> bool:
+    """Poll the visible text until ``text`` appears or the timeout passes."""
+    for _ in range(max(1, timeout_ms // 500)):
+        try:
+            if text in page.inner_text("body"):
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
+    return False
+
+
+def login_url(target_url: str) -> str:
+    """The Perspective login route for a client URL (pure).
+
+    ``<base>/data/perspective/client/<project>[/...]`` ->
+    ``<base>/data/perspective/login/<project>``; the gateway redirects that to
+    its IdP form and back to the client once signed in.
+    """
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(target_url)
+    marker = "/data/perspective/client/"
+    if marker not in parts.path:
+        raise ValueError(f"--login needs a Perspective client URL, got {target_url!r}")
+    project = parts.path.split(marker, 1)[1].split("/", 1)[0]
+    if not project:
+        raise ValueError(f"--login: no project in {target_url!r}")
+    return f"{parts.scheme}://{parts.netloc}/data/perspective/login/{project}"
+
+
+def _login(page, target_url: str, user: str, password: str, timeout_ms: int) -> None:
+    """Sign in through the gateway IdP form (username, CONTINUE, password,
+    CONTINUE). Credentials are never put in an error message."""
+    page.goto(login_url(target_url), wait_until="networkidle", timeout=timeout_ms)
+    page.fill("input[name=username]", user, timeout=timeout_ms)
+    page.get_by_text("CONTINUE", exact=True).click(timeout=timeout_ms)
+    page.locator("input[name=password]").wait_for(state="visible", timeout=timeout_ms)
+    page.fill("input[name=password]", password, timeout=timeout_ms)
+    page.get_by_text("CONTINUE", exact=True).click(timeout=timeout_ms)
+    try:
+        page.wait_for_url(lambda u: "/idp/" not in u, timeout=timeout_ms)
+    except Exception:
+        raise RuntimeValidationError(
+            "--login: still on the IdP form after submitting; check "
+            "IGNITION_VALIDATE_USER / IGNITION_VALIDATE_PASSWORD."
+        ) from None
+
+
 def validate(
     target_url: str,
     out_png: str = "/tmp/perspective.png",
@@ -192,12 +458,17 @@ def validate(
     timeout_ms: int = 30000,
     hydrate_ms: int = 3000,
     connect_timeout_ms: int = 15000,
+    steps: list[tuple] | None = None,
+    login: tuple[str, str] | None = None,
 ) -> dict:
     """Render ``target_url`` in headless Chrome and report runtime health.
 
     Returns a dict with: url, http_status, console_errors, page_errors,
     eula_dismissed, login_wall, component_crashes, quality_error_overlays,
-    crashed_components, visible_text_sample, screenshot.
+    crashed_components, visible_text_sample, visible_text, screenshot, and
+    with ``steps`` (see :func:`parse_step`): step_failures, step_screenshots, step_timings.
+
+    ``login`` = (user, password): sign in through the IdP form first.
 
     Raises :class:`RuntimeValidationError` if Playwright is not installed.
     """
@@ -218,6 +489,8 @@ def validate(
             lambda m: result["console_errors"].append(m.text) if m.type == "error" else None,
         )
         page.on("pageerror", lambda e: result["page_errors"].append(str(e)))
+        if login:
+            _login(page, target_url, login[0], login[1], timeout_ms)
         resp = page.goto(target_url, wait_until="networkidle", timeout=timeout_ms)
         result["http_status"] = resp.status if resp else None
         page.wait_for_timeout(hydrate_ms)
@@ -253,6 +526,11 @@ def validate(
             page.wait_for_timeout(500)
         # Let bindings settle.
         page.wait_for_timeout(hydrate_ms)
+        if steps:
+            import os
+
+            result["step_failures"], result["step_screenshots"], result["step_timings"] = _run_steps(
+                page, steps, os.path.dirname(os.path.abspath(out_png)), connect_timeout_ms)
         try:
             visible = page.inner_text("body").lower()
         except Exception:
@@ -297,9 +575,10 @@ def validate(
         except Exception:
             result["crashed_components"] = []
         try:
-            result["visible_text_sample"] = page.inner_text("body")[:400]
+            result["visible_text"] = page.inner_text("body")
         except Exception:
-            result["visible_text_sample"] = ""
+            result["visible_text"] = ""
+        result["visible_text_sample"] = result["visible_text"][:400]
         # IA symbol race (ia.symbol.valve, 8.3.8): a symbol that requested its
         # SVG layers while the session was still settling keeps an EMPTY,
         # visibility:hidden <svg> forever. Not a view defect -- the same view

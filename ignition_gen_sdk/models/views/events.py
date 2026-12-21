@@ -23,9 +23,9 @@ emit with model_dump(exclude_none=True, mode="json") produces the exact shape.
 """
 from __future__ import annotations
 
-from typing import Annotated, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 
 from ..base import IgnitionBaseModel
 
@@ -47,11 +47,26 @@ class ScriptEventConfig(IgnitionBaseModel):
 class NavEventConfig(IgnitionBaseModel):
     """Config payload for a navigation event handler.
 
-    Emits: {"url": "...", "newTab": true}  (newTab omitted when None)
+    The Designer's Navigation action has three target modes; exactly one is set:
+        URL:  {"url": "...", "newTab": true}   (newTab omitted when None)
+        Page: {"page": "/SCADA"}               (a mounted page path)
+        View: {"view": "Folder/View", "params": {...}}
     """
 
-    url: str
+    url: str | None = None
+    page: str | None = None
+    view: str | None = None
+    params: dict[str, Any] | None = None
     newTab: bool | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self) -> "NavEventConfig":
+        targets = [k for k in ("url", "page", "view") if getattr(self, k) is not None]
+        if len(targets) != 1:
+            raise ValueError(
+                "nav config needs exactly one of url/page/view, got %s" % (targets or "none")
+            )
+        return self
 
 
 # ---------------------------------------------------------------------------

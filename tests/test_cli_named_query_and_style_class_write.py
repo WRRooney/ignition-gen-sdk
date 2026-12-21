@@ -106,6 +106,59 @@ class TestNamedQueryWrite(unittest.TestCase):
             self.assertEqual(attrs["cacheAmount"], 30)
             self.assertEqual(attrs["cacheUnit"], "SEC")
 
+    def test_database_and_query_string_parameters(self):
+        # Connection and table chosen by the caller: database "{}" plus a
+        # Database parameter, and a QueryString pasted at {table}.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_project(root)
+            sql = _write_sql(root, "SELECT action FROM {table} WHERE id = :id\n")
+            res = _invoke(
+                root,
+                ["named-query", "write", "--project", "Demo",
+                 "--query-path", "Events/MySQL/Actions", "--file", str(sql),
+                 "--database-param", "database", "--query-string", "table",
+                 "--param", "id:Int4", "--no-scan"],
+            )
+            self.assertEqual(res.exit_code, 0, msg=res.output)
+            attrs = json.loads(
+                (root / "projects/Demo/ignition/named-query/Events/MySQL/Actions"
+                 / "resource.json").read_text()
+            )["attributes"]
+            self.assertEqual(attrs["database"], "{}")
+            self.assertEqual(
+                [(p["type"], p["identifier"], p["sqlType"]) for p in attrs["parameters"]],
+                [("Parameter", "id", 2), ("QueryString", "table", 7),
+                 ("Database", "database", 7)],
+            )
+
+    def test_query_string_missing_from_sql_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_project(root)
+            sql = _write_sql(root, "SELECT 1 AS one\n")
+            res = _invoke(
+                root,
+                ["named-query", "write", "--project", "Demo",
+                 "--query-path", "X/Y", "--file", str(sql),
+                 "--database", "Alarms", "--query-string", "table", "--no-scan"],
+            )
+            self.assertNotEqual(res.exit_code, 0)
+            self.assertIn("never appear", res.output)
+
+    def test_database_and_database_param_are_exclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_project(root)
+            sql = _write_sql(root, "SELECT 1 AS one\n")
+            for extra in ([], ["--database", "A", "--database-param", "database"]):
+                res = _invoke(
+                    root,
+                    ["named-query", "write", "--project", "Demo",
+                     "--query-path", "X/Y", "--file", str(sql), "--no-scan", *extra],
+                )
+                self.assertNotEqual(res.exit_code, 0, msg=extra)
+
     def test_cache_seconds_zero_leaves_caching_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

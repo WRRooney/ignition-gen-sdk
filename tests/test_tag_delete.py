@@ -306,3 +306,129 @@ class TestDeleteByName(unittest.TestCase):
             r = _run_name_delete(root, "--name", "Z*")
             self.assertEqual(r.exit_code, 1, msg=r.output)
             self.assertEqual((dest / "tags.json").read_text(), before)
+
+
+class TestDeleteLive(unittest.TestCase):
+    """--backend api: system.tag.deleteTags through a probe (mocked here)."""
+
+    def _invoke(self, *args, result=None, ok=True):
+        from ignition_gen_sdk.cli import app
+        out = {"ok": ok, "result": result, "log": [], "error": "Traceback: boom"}
+        with patch.dict(os.environ, {"IGNITION_API_TOKEN": "k:s"}), \
+                patch("ignition_gen_sdk.cli.cmd_probe.run_probe", return_value=out) as rp:
+            res = _runner().invoke(app, ["tag", "delete", "--backend", "api", *args])
+        return res, rp
+
+    def test_root_and_script(self):
+        from ignition_gen_sdk.cli.cmd_tag import live_delete_script, live_tag_root
+        self.assertEqual(live_tag_root("SCADA", "/A/B/", "instance"), "[SCADA]A/B")
+        self.assertEqual(live_tag_root("SCADA", "UserDefined", "type"), "[SCADA]_types_/UserDefined")
+        code = live_delete_script("[p]x'y", ["A*"], False)
+        self.assertNotIn("x'y", code)  # inputs travel base64-encoded
+        self.assertIn("system.tag.deleteTags(paths)", code)
+
+    def test_deletes_and_reports(self):
+        res, rp = self._invoke("--provider", "SCADA", "--path", "Scratch", "--kind", "type",
+                               result={"paths": ["[SCADA]_types_/Scratch"], "good": [True], "quality": ["Good"]})
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn("Deleted: [SCADA]_types_/Scratch", res.output)
+
+    def test_type_path_takes_types_prefix_too(self):
+        from ignition_gen_sdk.cli.cmd_tag import types_relative
+        self.assertEqual(types_relative("_types_/A/B"), "A/B")
+        self.assertEqual(types_relative("/A/_types_/"), "A/_types_")
+        from ignition_gen_sdk.cli import app
+        for path in ("Scratch", "_types_/Scratch"):
+            res = _runner().invoke(app, ["tag", "delete", "--provider", "SCADA", "--path", path,
+                                         "--kind", "type", "--dry-run"])
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertIn("tag-type-definition/SCADA/Scratch/", res.output)
+
+    def test_bad_quality_exits_1(self):
+        res, _ = self._invoke("--provider", "p", "--path", "A", "--name", "x*",
+                              result={"paths": ["[p]A/x1"], "good": [False], "quality": ["Bad_NotFound"]})
+        self.assertEqual(res.exit_code, 1)
+        self.assertIn("FAILED: [p]A/x1 (Bad_NotFound)", res.output)
+
+    def test_nothing_matched_exits_1(self):
+        res, _ = self._invoke("--provider", "p", "--path", "A", result={"paths": []})
+        self.assertEqual(res.exit_code, 1)
+
+    def test_dry_run_lists(self):
+        res, rp = self._invoke("--provider", "p", "--path", "A", "--dry-run", result={"paths": ["[p]A"]})
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn("Would delete: [p]A", res.output)
+        self.assertIn("'dryRun'", rp.call_args.args[1])
+
+    def test_script_error_exits_1(self):
+        res, _ = self._invoke("--provider", "p", "--path", "A", ok=False)
+        self.assertEqual(res.exit_code, 1)
+
+    def test_refuses_provider_root(self):
+        res, rp = self._invoke("--provider", "p", "--path", "/")
+        self.assertEqual(res.exit_code, 1)
+        rp.assert_not_called()
+
+
+class TestCleanupMarker(unittest.TestCase):
+    """ign tag cleanup-marker removes ONLY a bare empty marker."""
+
+    MARKER = {"scope": "G", "version": 1, "restricted": False, "overridable": True,
+              "files": [], "attributes": {"config": {}}}
+
+    def _folder(self, root: Path, marker: dict, extra: str | None = None) -> Path:
+        d = root / "config/resources/core/ignition/tag-type-definition/SCADA/UserDefined"
+        d.mkdir(parents=True)
+        (d / "unary-resource.json").write_text(json.dumps(marker, indent=2))
+        if extra == "Example":
+            (d / extra).mkdir()
+        elif extra:
+            (d / extra).write_text("[]")
+        return d
+
+    def _run(self, root: Path, *args):
+        from ignition_gen_sdk.cli import app
+        env = {"IGNITION_API_TOKEN": "k:s", "IGNITION_DATA_DIR": str(root)}
+        with patch.dict(os.environ, env), patch("ignition_gen_sdk.cli.cmd_tag.ScanClient") as scan:
+            res = _runner().invoke(app, ["tag", "cleanup-marker", "--provider", "SCADA", "--path", "UserDefined", *args])
+        return res, scan
+
+    def test_removes_marker_keeps_subfolder_and_scans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._folder(Path(tmp), self.MARKER, extra="Example")
+            res, scan = self._run(Path(tmp))
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertFalse((d / "unary-resource.json").exists())
+            self.assertTrue((d / "Example").is_dir())
+            scan.return_value.__enter__.return_value.scan_config.assert_called_once()
+
+    def test_empty_folder_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._folder(Path(tmp), self.MARKER)
+            res, _ = self._run(Path(tmp))
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertFalse(d.exists())
+
+    def test_dry_run_keeps_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._folder(Path(tmp), self.MARKER)
+            res, scan = self._run(Path(tmp), "--dry-run")
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertIn("Would delete", res.output)
+            self.assertTrue((d / "unary-resource.json").exists())
+            scan.assert_not_called()
+
+    def test_refuses_non_empty_marker_and_data_files(self):
+        for marker, extra in ((dict(self.MARKER, files=["udts.json"]), None),
+                              (self.MARKER, "udts.json"),
+                              (dict(self.MARKER, attributes={"config": {"x": 1}}), None)):
+            with tempfile.TemporaryDirectory() as tmp:
+                d = self._folder(Path(tmp), marker, extra=extra)
+                res, _ = self._run(Path(tmp))
+                self.assertEqual(res.exit_code, 1, (marker, extra, res.output))
+                self.assertTrue((d / "unary-resource.json").exists())
+
+    def test_missing_marker_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _ = self._run(Path(tmp))
+            self.assertEqual(res.exit_code, 1)

@@ -96,6 +96,16 @@ def _get_api() -> tuple[Settings, IgnitionAPIClient]:
     return settings, client
 
 
+def default_query(path: str) -> str:
+    """``tags/export`` 400s without ``type``: default it to json (pure)."""
+    from urllib.parse import parse_qs, urlsplit
+
+    parts = urlsplit(path)
+    if parts.path.rstrip("/").endswith("/tags/export") and "type" not in parse_qs(parts.query):
+        return path + ("&" if parts.query else "?") + "type=json"
+    return path
+
+
 def _read_body(
     json_arg: str | None,
     file_arg: str | None,
@@ -287,6 +297,7 @@ def api_cmd(
     leak surface.
     """
     method = method.upper()
+    path = default_query(path)
 
     # 1. Body resolution.
     try:

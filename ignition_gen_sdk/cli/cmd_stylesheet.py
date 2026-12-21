@@ -44,11 +44,26 @@ def show_cmd(
     project: Annotated[
         str, typer.Option("--project", help="Project name (REQUIRED — must already exist).")
     ],
+    marker: Annotated[
+        str | None,
+        typer.Option("--marker", help="Print only this ign block (delimiters included)."),
+    ] = None,
 ) -> None:
-    """Print ``--project``'s stylesheet.css (read-only)."""
+    """Print ``--project``'s stylesheet.css, or one ign block (read-only)."""
     settings = _settings()
+    backend = ProjectDiskBackend(settings)
     try:
-        css = ProjectDiskBackend(settings).read_stylesheet(project)
+        if marker is not None:
+            block = backend.read_stylesheet_block(project, marker)
+            if block is None:
+                render_error(
+                    ValueError(f"no block 'ign:{marker}' in {project}'s stylesheet."),
+                    no_color=False,
+                )
+                raise typer.Exit(code=1)
+            typer.echo(block)
+            return
+        css = backend.read_stylesheet(project)
     except ProjectNotFoundError as e:
         render_error(e, no_color=False)
         raise typer.Exit(code=1) from None

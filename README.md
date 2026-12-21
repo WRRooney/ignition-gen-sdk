@@ -83,7 +83,7 @@ module paths work but may move between minor versions.
 
 | Group | Verbs | Writes |
 |---|---|---|
-| `tag` | build, push, import, udt-type, udt-instance, set-udt-member-prop, set-udt-type-prop, delete | API or disk |
+| `tag` | build, push, import, udt-type, udt-instance, set-udt-member-prop, set-udt-type-prop, delete, cleanup-marker | API or disk |
 | `view` | build, write, set-prop, replace-text, delete, validate | disk |
 | `page`, `session-props`, `script`, `named-query`, `style-class`, `stylesheet`, `theme` | write/list/delete per resource | disk |
 | `provider`, `db-conn`, `alarm-journal`, `driver` | list, get, create, update, delete, rename, describe | API |
@@ -94,6 +94,7 @@ module paths work but may move between minor versions.
 | `openapi` | fetch (refresh the spec), gen, docs | `.ign/` |
 | `diff`, `logs`, `component` | read-only | — |
 | `tools` | list, run — your own generators in `.ign_tools/` | whatever they do |
+| `probe` | run — a Jython snippet in gateway scope via a throwaway view (NOT read-only: the snippet can write) | temp view + page, always removed |
 | `builtins` | audit (unknown `system.*`/expression calls), refresh | — |
 | `icons` | list glyphs a Perspective module actually ships | — |
 

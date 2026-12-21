@@ -232,11 +232,16 @@ class DiskBackend:
         """Write a UDT *definition* ``udts.json`` (flat) + ``unary-resource.json``
         under ``config/resources/core/ignition/tag-type-definition/``.
 
+        Merges by name into an existing ``udts.json``: same-named types are
+        replaced, new ones appended, every other type in the file kept. A
+        folder's types share one file, so a whole-file rewrite would delete
+        the siblings from the gateway on the next scan.
+
         Returns the directory written to. Gateway needs a `/scan/config` after.
         """
         dest = self._tag_type_def_path(provider, path)
         self._assert_not_local(dest)
-        payload = udt_types_to_disk(types)
+        payload = _merge_by_name(dest / "udts.json", udt_types_to_disk(types))
         self._write_payload_with_sidecar(
             dest, "udts.json", dumps_designer(payload)
         )
@@ -460,6 +465,35 @@ class DiskBackend:
             )
         shutil.rmtree(dest)
         return dest
+
+    def delete_empty_marker(self, provider: str, path: str, kind: str = "type", dry_run: bool = False) -> Path:
+        """Remove a folder's EMPTY ``unary-resource.json`` (``"files": []``, no data file).
+
+        The gateway leaves one behind when a delete empties a folder. Refuses
+        (ValueError) anything else: a marker listing files, a folder that still
+        holds tags.json / udts.json, or a file that differs from the bare marker
+        shape. The folder is removed too when nothing else is left in it.
+        Raises :class:`TagNotFoundError` when there is no marker.
+        """
+        dest = self._tag_type_def_path(provider, path) if kind == "type" else self._tag_def_path(provider, path)
+        self._assert_not_local(dest)
+        marker = dest / "unary-resource.json"
+        if not marker.is_file():
+            raise TagNotFoundError(f"no unary-resource.json at {dest}")
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except ValueError:
+            raise ValueError(f"{marker} is not valid JSON; refusing to delete it") from None
+        if data != _UNARY_RESOURCE_BASE:
+            raise ValueError(f"{marker} is not an empty marker (files {data.get('files') if isinstance(data, dict) else '?'}); refusing")
+        held = [f for f in self._DATA_FILES if (dest / f).exists()]
+        if held:
+            raise ValueError(f"{dest} still holds {', '.join(held)}; refusing to delete its marker")
+        if not dry_run:
+            marker.unlink()
+            if not any(dest.iterdir()):
+                dest.rmdir()
+        return marker
 
     def delete_udt_type(self, provider: str, path: str) -> Path:
         """Remove the tag-type-definition directory (udts.json + sidecar) from disk.

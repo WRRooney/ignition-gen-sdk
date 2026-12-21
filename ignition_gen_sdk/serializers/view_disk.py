@@ -7,7 +7,7 @@ the tag_disk.py pattern (which wraps in 'usr' envelope — tag-specific).
 None — it does NOT strip nested dict entries with None values. So
 ``View.params={"TankNo": None}`` correctly serializes to JSON ``null``.
 That is intentional for declared properties (a param/custom key must
-exist even with no value), but NOT for ``position``/``props``, where the
+exist even with no value), but NOT for ``position``/``props.style``, where the
 Designer deletes unset keys on save — see _NULL_STRIPPED_SUBTREES.
 """
 from __future__ import annotations
@@ -17,12 +17,14 @@ from typing import Any
 from ..models.views.view import View
 
 
-# Subtrees the Designer strips nulls from on save. A null INSIDE position/props
-# is an unset layout or style value: the Designer deletes the key outright, so
-# emitting it produces a phantom diff on every round-trip. Everywhere else a
-# null is a DECLARED property with no value yet (params.tagPath, custom.value)
-# and deleting the key would delete the declaration — never strip those.
-_NULL_STRIPPED_SUBTREES = ("position", "props")
+# Subtrees the Designer strips nulls from on save. A null INSIDE position or
+# props.style is an unset layout or style value: the Designer deletes the key
+# outright, so emitting it produces a phantom diff on every round-trip.
+# Everywhere else a null is kept. That includes the rest of props: the Designer
+# saves component-schema nulls there (ia.chart.xy series column width/height,
+# axis grid minDistance, ia.display.* desiredHigh/value), and dropping them
+# changes the component's defaults. Declared custom/params nulls stay too.
+_NULL_STRIPPED_SUBTREES = ("position", "props.style")
 
 
 def _drop_nulls(node: Any) -> Any:
@@ -39,13 +41,17 @@ def _sorted_keys(node: Any) -> Any:
     all object keys sorted (verified across Designer-written views). Keeps
     ign writes git-diff-minimal against Designer-saved files.
 
-    Doubles as the null-strip pass for `position`/`props` subtrees, for the
+    Doubles as the null-strip pass for `position` and `props.style`, for the
     same diff-minimal reason (see _NULL_STRIPPED_SUBTREES)."""
     if isinstance(node, dict):
         out = {}
         for k in sorted(node):
             v = _sorted_keys(node[k])
-            out[k] = _drop_nulls(v) if k in _NULL_STRIPPED_SUBTREES else v
+            if k == "position":
+                v = _drop_nulls(v)
+            elif k == "props" and isinstance(v, dict) and "style" in v:
+                v = dict(v, style=_drop_nulls(v["style"]))
+            out[k] = v
         return out
     if isinstance(node, list):
         return [_sorted_keys(v) for v in node]

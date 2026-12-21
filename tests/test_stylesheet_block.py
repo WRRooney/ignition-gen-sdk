@@ -119,5 +119,31 @@ def test_upsert_and_remove_find_a_legacy_ig_gen_block():
         assert "nav" not in css_path.read_text()
 
 
+def test_read_block_returns_exactly_the_upserted_block_or_none():
+    with tempfile.TemporaryDirectory() as d:
+        be = _backend(Path(d))
+        be.write_stylesheet_block("Demo", "nav", ".a { color: red; }")
+        be.write_stylesheet_block("Demo", "other", ".b {}")
+        assert be.read_stylesheet_block("Demo", "nav") == (
+            "/* >>> ign:nav */\n.a { color: red; }\n/* <<< ign:nav */")
+        assert be.read_stylesheet_block("Demo", "missing") is None
+
+
+def test_show_marker_cli_prints_the_block_and_errors_when_absent(monkeypatch):
+    from typer.testing import CliRunner
+
+    from ignition_gen_sdk.cli import cmd_stylesheet
+
+    with tempfile.TemporaryDirectory() as d:
+        be = _backend(Path(d))
+        be.write_stylesheet_block("Demo", "nav", ".a {}")
+        monkeypatch.setattr(cmd_stylesheet, "_settings", lambda: _Settings(Path(d)))
+        runner = CliRunner()
+        ok = runner.invoke(cmd_stylesheet.stylesheet_app, ["show", "--project", "Demo", "--marker", "nav"])
+        assert ok.exit_code == 0 and ok.output == "/* >>> ign:nav */\n.a {}\n/* <<< ign:nav */\n"
+        bad = runner.invoke(cmd_stylesheet.stylesheet_app, ["show", "--project", "Demo", "--marker", "nope"])
+        assert bad.exit_code == 1 and "ign:nope" in bad.output
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
